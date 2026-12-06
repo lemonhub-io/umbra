@@ -168,6 +168,9 @@ The inbound port auto-detects SOCKS5 (incl. UDP ASSOCIATE) and HTTP CONNECT
 
 ## Design notes
 
+- **TCP address fallback.** The client and server stagger connection attempts
+  across resolved IPv4 and IPv6 addresses. DNS and dialing share one timeout
+  budget. When an attempt succeeds, the remaining attempts are cancelled.
 - **Cover splice, not emulation.** Invalid sessions are forwarded to a real
   HTTP origin after TLS termination (Trojan model). Probes get a real website
   with a real certificate on a real domain — there is no Umbra signature to

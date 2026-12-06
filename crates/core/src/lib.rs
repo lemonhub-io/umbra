@@ -1,4 +1,5 @@
 pub mod proto;
+pub mod tcp;
 pub mod tls;
 
 /// Initialize logging and the rustls provider for an Umbra executable.

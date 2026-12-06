@@ -22,7 +22,8 @@ use crate::tls;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+// Leave time for the result to reach the client before its 15 s status deadline.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 /// Every UDP endpoint session is reaped after this much silence.
 const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -177,15 +178,8 @@ async fn serve_connect<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let candidates = addr.resolve_all().await.unwrap_or_default();
-    let mut target = None;
-    for sa in candidates {
-        if let Ok(Ok(s)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(sa)).await {
-            target = Some(s);
-            break;
-        }
-    }
-    let status = if target.is_some() {
+    let target = addr.connect_tcp(CONNECT_TIMEOUT).await;
+    let status = if target.is_ok() {
         proto::STATUS_OK
     } else {
         proto::STATUS_UNREACHABLE
@@ -199,7 +193,7 @@ where
     };
     io.write_all(&response[..response_len]).await?;
     io.flush().await?;
-    let Some(mut target) = target else {
+    let Ok(mut target) = target else {
         return Ok(());
     };
     let _ = target.set_nodelay(true);

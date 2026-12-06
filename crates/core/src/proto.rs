@@ -35,10 +35,12 @@ use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
@@ -217,6 +219,15 @@ impl Address {
                 anyhow::ensure!(!addrs.is_empty(), "dns: no addresses for {d}");
                 Ok(addrs)
             }
+        }
+    }
+
+    /// Establish TCP within a single DNS and connection budget.
+    pub async fn connect_tcp(&self, budget: Duration) -> io::Result<TcpStream> {
+        match self {
+            Self::V4(ip, port) => crate::tcp::connect((IpAddr::from(*ip), *port), budget).await,
+            Self::V6(ip, port) => crate::tcp::connect((IpAddr::from(*ip), *port), budget).await,
+            Self::Domain(host, port) => crate::tcp::connect((host.as_str(), *port), budget).await,
         }
     }
 

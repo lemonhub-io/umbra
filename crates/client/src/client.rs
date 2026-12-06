@@ -11,6 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use umbra_core::proto::{self, Address};
+use umbra_core::tcp;
 use umbra_core::tls::exporter;
 
 use crate::config::ClientConfig;
@@ -86,11 +87,9 @@ impl Connector {
     /// Establish an authenticated Umbra session. Sends the auth header
     /// immediately after the (usually resumed, 1-RTT) handshake.
     async fn session(&self, cmd: u8, addr: &Address, initial_data: &[u8]) -> Result<DynStream> {
-        let tcp = match timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(&self.inner.server)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(e).context("tcp connect"),
-            Err(_) => bail!("tcp connect timed out"),
-        };
+        let tcp = tcp::connect(self.inner.server.as_str(), TCP_CONNECT_TIMEOUT)
+            .await
+            .with_context(|| format!("connect to {}", self.inner.server))?;
         let _ = tcp.set_nodelay(true);
 
         let (mut stream, exporter) = if let Some(mini) = &self.inner.mini {
