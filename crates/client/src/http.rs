@@ -38,15 +38,6 @@ pub async fn handle(stream: &mut TcpStream, connector: Connector) -> Result<()> 
         None => (target_s, "/"),
     };
     let addr = parse_authority(authority, Some(80))?;
-    let mut upstream = match connector.connect_tcp(&addr).await {
-        Ok(s) => s,
-        Err(_) => {
-            stream
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                .await?;
-            bail!("uplink connect failed");
-        }
-    };
     // Rewrite the request line to origin form and strip proxy-specific headers.
     let mut out = format!("{method} {path} {version}\r\n").into_bytes();
     for line in lines {
@@ -64,8 +55,16 @@ pub async fn handle(stream: &mut TcpStream, connector: Connector) -> Result<()> 
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
-    upstream.write_all(&out).await?;
-    upstream.write_all(&raw[head_end..]).await?; // any pipelined body bytes
+    out.extend_from_slice(&raw[head_end..]);
+    let mut upstream = match connector.connect_tcp_with_data(&addr, &out).await {
+        Ok(s) => s,
+        Err(e) => {
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            return Err(e.context("uplink connect failed"));
+        }
+    };
     let _ = copy_bidirectional(stream, &mut upstream).await;
     Ok(())
 }
@@ -131,14 +130,11 @@ async fn tunnel(
     addr: Address,
     leftover: &[u8],
 ) -> Result<()> {
-    match connector.connect_tcp(&addr).await {
+    match connector.connect_tcp_with_data(&addr, leftover).await {
         Ok(mut remote) => {
             stream
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;
-            if !leftover.is_empty() {
-                remote.write_all(leftover).await?;
-            }
             let _ = copy_bidirectional(stream, &mut remote).await;
             Ok(())
         }

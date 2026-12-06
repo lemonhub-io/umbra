@@ -20,6 +20,8 @@ pub struct ClientConfig {
     /// ClientHello fingerprint: "chrome" (default, byte-mimicked handshake)
     /// or "rustls" (generic library fingerprint).
     pub fingerprint: Option<String>,
+    /// Send buffered HTTP bytes with CONNECT when the server supports it.
+    pub first_flight: Option<bool>,
     /// Set when the server runs `transport = "plain"` behind a TLS
     /// terminator. The client's TLS session ends at the terminator, so no
     /// shared TLS exporter exists — auth binds to a zero exporter and

@@ -5,6 +5,7 @@ use rand::RngCore;
 use rustls::pki_types::ServerName;
 use std::sync::Arc;
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -37,6 +38,7 @@ struct Inner {
     server: String,
     server_name: ServerName<'static>,
     key: [u8; 32],
+    first_flight: bool,
     /// Server is a `transport = "plain"` backend behind a TLS terminator:
     /// no shared session exporter exists, so auth uses the zero exporter.
     server_plain: bool,
@@ -67,6 +69,7 @@ impl Connector {
                 server: cfg.server.clone(),
                 server_name,
                 key: proto::derive_key(&cfg.password),
+                first_flight: cfg.first_flight.unwrap_or(false),
                 server_plain: cfg.server_plain.unwrap_or(false),
                 udp_timeout: cfg
                     .udp_timeout_secs
@@ -82,7 +85,7 @@ impl Connector {
 
     /// Establish an authenticated Umbra session. Sends the auth header
     /// immediately after the (usually resumed, 1-RTT) handshake.
-    async fn session(&self, cmd: u8, addr: &Address) -> Result<DynStream> {
+    async fn session(&self, cmd: u8, addr: &Address, initial_data: &[u8]) -> Result<DynStream> {
         let tcp = match timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(&self.inner.server)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(e).context("tcp connect"),
@@ -132,27 +135,62 @@ impl Connector {
 
         let mut nonce = [0u8; proto::NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce);
-        let req = proto::build_request(&self.inner.key, &exporter, &nonce, cmd, addr);
+        let first_flight_len = if self.inner.first_flight {
+            initial_data.len().min(proto::MAX_CONNECT_DATA)
+        } else {
+            0
+        };
+        let req = if first_flight_len > 0 {
+            proto::build_connect_data(
+                &self.inner.key,
+                &exporter,
+                &nonce,
+                addr,
+                &initial_data[..first_flight_len],
+            )?
+        } else {
+            proto::build_request(&self.inner.key, &exporter, &nonce, cmd, addr)
+        };
         stream.write_all(&req).await?;
         stream.flush().await?;
-        match timeout(STATUS_TIMEOUT, stream.read_u8()).await {
-            Ok(Ok(proto::STATUS_OK)) => Ok(stream),
-            Ok(Ok(proto::STATUS_UNREACHABLE)) => bail!("server: target unreachable"),
-            Ok(Ok(s)) => bail!("server: unexpected status {s:#x}"),
-            Ok(Err(e)) => Err(e).context("read status"),
-            Err(_) => bail!("status read timed out"),
+        let status = timeout(STATUS_TIMEOUT, async {
+            let status = stream.read_u8().await.context("read status")?;
+            if first_flight_len > 0 {
+                let mut tag = [0; proto::TAG_LEN];
+                stream.read_exact(&mut tag).await.context("read CONNECT status tag")?;
+                let expected = proto::connect_status_tag(&self.inner.key, &exporter, &nonce, status);
+                anyhow::ensure!(bool::from(tag.ct_eq(&expected)), "invalid CONNECT status tag");
+            }
+            Ok::<_, anyhow::Error>(status)
+        })
+        .await
+        .context("status read timed out")??;
+        match status {
+            proto::STATUS_OK => {}
+            proto::STATUS_UNREACHABLE => bail!("server: target unreachable"),
+            s => bail!("server: unexpected status {s:#x}"),
         }
+        if first_flight_len < initial_data.len() {
+            stream.write_all(&initial_data[first_flight_len..]).await?;
+            stream.flush().await?;
+        }
+        Ok(stream)
     }
 
     /// CONNECT a TCP tunnel to `addr` through the server.
     pub async fn connect_tcp(&self, addr: &Address) -> Result<DynStream> {
-        self.session(proto::CMD_CONNECT, addr).await
+        self.connect_tcp_with_data(addr, &[]).await
+    }
+
+    /// Forward buffered data, using the CONNECT extension when configured.
+    pub async fn connect_tcp_with_data(&self, addr: &Address, data: &[u8]) -> Result<DynStream> {
+        self.session(proto::CMD_CONNECT, addr, data).await
     }
 
     /// Open a UDP-associate channel (framed datagrams follow the status byte).
     pub async fn connect_udp(&self) -> Result<DynStream> {
         // Address field is unused for associations.
-        self.session(proto::CMD_UDP_ASSOCIATE, &Address::V4([0, 0, 0, 0], 0))
+        self.session(proto::CMD_UDP_ASSOCIATE, &Address::V4([0, 0, 0, 0], 0), &[])
             .await
     }
 }

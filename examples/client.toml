@@ -19,6 +19,9 @@ password = "same-passphrase-as-the-server-user"
                            # (GREASE, ALPS, ECH-grease, permuted extensions)
 # fingerprint = "rustls"   # compatibility path: generic rustls library hello
 
+# Requires a server that supports CONNECT_DATA.
+# first_flight = true
+
 # Set true when the server runs transport = "plain" behind a TLS
 # terminator (nginx stream proxy_pass etc.). The client's TLS session ends
 # at the terminator, so auth binds to a zero exporter instead of a shared

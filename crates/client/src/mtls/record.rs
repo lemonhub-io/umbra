@@ -11,7 +11,10 @@ pub const CT_ALERT: u8 = 21;
 pub const CT_HANDSHAKE: u8 = 22;
 pub const CT_APPLICATION_DATA: u8 = 23;
 
-pub const MAX_RECORD: usize = 16384 + 256; // plaintext + expansion
+pub const HEADER_LEN: usize = 5;
+pub const MAX_PLAINTEXT: usize = 1 << 14;
+pub const MAX_CIPHERTEXT: usize = MAX_PLAINTEXT + 256;
+const TAG_LEN: usize = 16;
 
 /// One direction's AEAD state: key, fixed IV, sequence counter.
 pub struct CipherState {
@@ -43,71 +46,68 @@ impl CipherState {
         Ok(Nonce::assume_unique_for_key(n))
     }
 
-    /// Encrypt `plaintext` under `outer_type` (should be 23 for encrypted msgs;
-    /// the real inner type is appended to the plaintext before sealing).
+    /// Encrypt a TLS 1.3 record into the caller's reusable buffer.
     pub fn encrypt(
         &mut self,
-        outer_type: u8,
         inner_type: u8,
         plaintext: &[u8],
-    ) -> Result<Vec<u8>> {
-        let mut body = Vec::with_capacity(plaintext.len() + 1 + 16);
-        body.extend_from_slice(plaintext);
-        body.push(inner_type);
-        let mut rec = Vec::with_capacity(5 + body.len() + 16);
-        rec.push(outer_type);
-        rec.extend_from_slice(&[0x03, 0x03]);
-        rec.extend_from_slice(&((body.len() + 16) as u16).to_be_bytes());
-        let aad = Aad::from(&rec[..]);
+        record: &mut Vec<u8>,
+    ) -> Result<()> {
+        anyhow::ensure!(plaintext.len() <= MAX_PLAINTEXT, "oversized TLS plaintext");
+        let len = plaintext.len() + 1 + TAG_LEN;
+        let [hi, lo] = (len as u16).to_be_bytes();
+        let header = [CT_APPLICATION_DATA, 0x03, 0x03, hi, lo];
+        record.clear();
+        record.reserve(HEADER_LEN + len);
+        record.extend_from_slice(&header);
+        record.extend_from_slice(plaintext);
+        record.push(inner_type);
         let nonce = self.nonce()?;
-        self.key
-            .seal_in_place_append_tag(nonce, aad, &mut body)
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::from(header), &mut record[HEADER_LEN..])
             .map_err(|_| anyhow::anyhow!("aead seal"))?;
         self.seq += 1;
-        rec.extend_from_slice(&body);
-        Ok(rec)
+        record.extend_from_slice(tag.as_ref());
+        Ok(())
     }
 
-    /// Decrypt a record; returns (inner_type, plaintext).
-    pub fn decrypt(&mut self, outer_type: u8, record: &[u8]) -> Result<(u8, Vec<u8>)> {
-        if record.len() < 5 + 16 + 1 {
+    /// Decrypt a TLSCiphertext record in place and borrow its plaintext.
+    pub fn decrypt<'a>(&mut self, record: &'a mut [u8]) -> Result<(u8, &'a [u8])> {
+        if record.len() < HEADER_LEN + TAG_LEN + 1 {
             bail!("short record");
         }
-        let aad = Aad::from(&record[..5]);
-        let mut body = record[5..].to_vec();
+        let (header, body) = record.split_at_mut(HEADER_LEN);
         let nonce = self.nonce()?;
-        let pt_len = self
+        let plaintext = self
             .key
-            .open_in_place(nonce, aad, &mut body)
-            .map_err(|_| anyhow::anyhow!("aead open failed (bad record)"))?
-            .len();
-        body.truncate(pt_len);
+            .open_in_place(nonce, Aad::from(&*header), body)
+            .map_err(|_| anyhow::anyhow!("aead open failed (bad record)"))?;
         self.seq += 1;
-        // Strip inner-content-type (last non-zero byte per RFC 8446 §5.2).
-        while let Some(&0) = body.last() {
-            body.pop();
-        }
-        let inner = body.pop().context("no inner content type")?;
-        if outer_type == CT_APPLICATION_DATA {
-            Ok((inner, body))
-        } else {
-            Ok((outer_type, body)) // alerts/CCS may arrive un-encrypted-form too
-        }
+        anyhow::ensure!(
+            plaintext.len() <= MAX_PLAINTEXT + 1,
+            "oversized TLS inner plaintext"
+        );
+        let type_pos = plaintext
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .context("no inner content type")?;
+        Ok((plaintext[type_pos], &plaintext[..type_pos]))
     }
 }
 
 /// Read one raw TLS record header+body from the stream.
 pub async fn read_record<R: AsyncRead + Unpin>(r: &mut R) -> Result<(u8, Vec<u8>)> {
-    let mut hdr = [0u8; 5];
+    let mut hdr = [0u8; HEADER_LEN];
     r.read_exact(&mut hdr).await?;
     let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-    if len > MAX_RECORD + 2048 {
+    if len > MAX_CIPHERTEXT {
         bail!("oversized record {len}");
     }
-    let mut rec = Vec::with_capacity(5 + len);
+    let mut rec = Vec::with_capacity(HEADER_LEN + len);
     rec.extend_from_slice(&hdr);
-    rec.resize(5 + len, 0);
-    r.read_exact(&mut rec[5..]).await?;
+    rec.resize(HEADER_LEN + len, 0);
+    r.read_exact(&mut rec[HEADER_LEN..]).await?;
     Ok((hdr[0], rec))
 }
 

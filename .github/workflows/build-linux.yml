@@ -19,6 +19,8 @@ jobs:
           persist-credentials: false
       - name: Build client and server
         run: cargo build --release --locked -p umbra-client -p umbra-server
+      - name: Verify HTTP first flight
+        run: cargo test --release --locked -p umbra itest::test_http_forward_sends_before_status -- --exact
       - uses: actions/upload-artifact@v7
         with:
           name: umbra-linux-x86_64

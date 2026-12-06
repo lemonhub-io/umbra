@@ -11,10 +11,12 @@ mod keys;
 mod record;
 
 use anyhow::{bail, Context, Result};
+use bytes::{Buf, Bytes, BytesMut};
 use rustls::pki_types::{CertificateDer, ServerName};
 use sha2::Digest;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
@@ -23,7 +25,10 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 pub use certvfy::Verify;
 use keys::Cipher;
-use record::{CipherState, CT_ALERT, CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE};
+use record::{
+    CipherState, CT_ALERT, CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, HEADER_LEN,
+    MAX_CIPHERTEXT, MAX_PLAINTEXT,
+};
 
 const GROUP_X25519: u16 = 0x001d;
 const GROUP_P256: u16 = 0x0017;
@@ -296,17 +301,17 @@ impl MiniConnector {
         let mut fin_msg_raw: Option<Vec<u8>> = None;
 
         while server_fin.is_none() {
-            let (ty, rec) = record::read_record(&mut io).await?;
+            let (ty, mut rec) = record::read_record(&mut io).await?;
             match ty {
                 CT_CHANGE_CIPHER_SPEC => continue,
                 CT_ALERT => bail!("{}", alert_err(&rec)),
                 CT_APPLICATION_DATA => {}
                 _ => bail!("unexpected record {ty} during handshake"),
             }
-            let (inner, data) = recv_cipher.decrypt(ty, &rec)?;
+            let (inner, data) = recv_cipher.decrypt(&mut rec)?;
             match inner {
-                CT_HANDSHAKE => hsbuf.extend_from_slice(&data),
-                CT_ALERT => bail!("flight {}", alert_err_plain(&data)),
+                CT_HANDSHAKE => hsbuf.extend_from_slice(data),
+                CT_ALERT => bail!("flight {}", alert_err_plain(data)),
                 _ => continue,
             }
             loop {
@@ -374,8 +379,8 @@ impl MiniConnector {
         let fin_key_c = c_hs.finished_key()?;
         let cfin_body = keys::hmac(cipher.is_sha384(), &fin_key_c, &th_server_fin);
         let cfin_msg = hs::hs_msg(hs::HS_FINISHED, &cfin_body);
-        let fin_rec =
-            send_cipher_hs.encrypt(CT_APPLICATION_DATA, CT_HANDSHAKE, &cfin_msg)?;
+        let mut fin_rec = Vec::new();
+        send_cipher_hs.encrypt(CT_HANDSHAKE, &cfin_msg, &mut fin_rec)?;
         io.write_all(&fin_rec).await?;
         io.flush().await?;
         msgs.extend_from_slice(&cfin_msg);
@@ -388,11 +393,12 @@ impl MiniConnector {
 
         Ok(MiniTls {
             io,
-            recv: Some(recv),
-            send: Some(send),
-            raw_in: Vec::with_capacity(20480),
-            plain_out: VecDeque::new(),
-            write_pending: VecDeque::new(),
+            recv,
+            send,
+            raw_in: BytesMut::new(),
+            plain_out: Bytes::new(),
+            write_pending: Vec::new(),
+            write_offset: 0,
             // Handshake bytes that coalesced with Finished (e.g. first NST).
             hs_post: hsbuf,
             res_master: ks.resumption_master,
@@ -468,14 +474,15 @@ struct TicketSink {
 /// An established TLS 1.3 session: AsyncRead + AsyncWrite over the record layer.
 pub struct MiniTls<S> {
     io: S,
-    recv: Option<CipherState>,
-    send: Option<CipherState>,
+    recv: CipherState,
+    send: CipherState,
     /// Raw received bytes not yet framed into a complete record.
-    raw_in: Vec<u8>,
+    raw_in: BytesMut,
     /// Decrypted application data awaiting the caller.
-    plain_out: VecDeque<u8>,
+    plain_out: Bytes,
     /// Encrypted records not yet fully written.
-    write_pending: VecDeque<u8>,
+    write_pending: Vec<u8>,
+    write_offset: usize,
     /// Post-handshake handshake bytes being reassembled (NewSessionTicket).
     hs_post: Vec<u8>,
     res_master: Vec<u8>,
@@ -538,77 +545,67 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MiniTls<S> {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = &mut *self;
         loop {
-            // 1. serve pending plaintext
-            if !self.plain_out.is_empty() {
-                let n = buf.remaining().min(self.plain_out.len());
-                let mut tmp = Vec::with_capacity(n);
-                for _ in 0..n {
-                    tmp.push(self.plain_out.pop_front().unwrap());
+            if !this.plain_out.is_empty() {
+                let n = buf.remaining().min(this.plain_out.len());
+                buf.put_slice(&this.plain_out[..n]);
+                if n == this.plain_out.len() {
+                    this.plain_out = Bytes::new();
+                } else {
+                    this.plain_out.advance(n);
                 }
-                buf.put_slice(&tmp);
                 return Poll::Ready(Ok(()));
             }
-            if self.inbound_closed {
+            if this.inbound_closed {
                 return Poll::Ready(Ok(()));
             }
-            // 2. try to parse a complete record out of raw_in
-            if self.raw_in.len() >= 5 {
-                let len = u16::from_be_bytes([self.raw_in[3], self.raw_in[4]]) as usize;
-                if self.raw_in.len() >= 5 + len {
-                    let rec: Vec<u8> = self.raw_in.drain(..5 + len).collect();
-                    let outer = rec[0];
-                    if outer == CT_APPLICATION_DATA {
-                        let inner = self
-                            .recv
-                            .as_mut()
-                            .and_then(|c| c.decrypt(outer, &rec).ok());
-                        match inner {
-                            Some((CT_APPLICATION_DATA, data)) => {
-                                self.plain_out.extend(data);
-                                continue;
-                            }
-                            Some((CT_HANDSHAKE, data)) => {
-                                self.hs_post.extend_from_slice(&data);
-                                self.process_post_hs();
-                                continue;
-                            }
-                            Some((CT_ALERT, _data)) => {
-                                self.inbound_closed = true;
-                                continue;
-                            }
-                            Some((_, _)) => continue,
-                            None => {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "bad tls record",
-                                )));
+            if this.raw_in.len() >= HEADER_LEN {
+                let len = u16::from_be_bytes([this.raw_in[3], this.raw_in[4]]) as usize;
+                if len > MAX_CIPHERTEXT {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "oversized TLS record",
+                    )));
+                }
+                if this.raw_in.len() >= HEADER_LEN + len {
+                    let mut record = this.raw_in.split_to(HEADER_LEN + len);
+                    match record[0] {
+                        CT_APPLICATION_DATA => {
+                            let (inner, data) = this
+                                .recv
+                                .decrypt(&mut record)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                            match inner {
+                                CT_APPLICATION_DATA => {
+                                    let end = HEADER_LEN + data.len();
+                                    this.plain_out = record.freeze().slice(HEADER_LEN..end);
+                                }
+                                CT_HANDSHAKE => {
+                                    this.hs_post.extend_from_slice(data);
+                                    this.process_post_hs();
+                                }
+                                CT_ALERT => this.inbound_closed = true,
+                                _ => {}
                             }
                         }
-                    } else if outer == CT_ALERT {
-                        self.inbound_closed = true;
-                        continue;
-                    } else if outer == CT_CHANGE_CIPHER_SPEC {
-                        continue;
-                    } else {
-                        continue; // stray record type: ignore
-                    }
-                }
-            }
-            // 3. need more bytes
-            let mut tmp = [0u8; 16384];
-            let mut rb = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut self.io).poll_read(cx, &mut rb) {
-                Poll::Ready(Ok(())) => {
-                    if rb.filled().is_empty() {
-                        self.inbound_closed = true;
-                    } else {
-                        self.raw_in.extend_from_slice(rb.filled());
+                        CT_ALERT => this.inbound_closed = true,
+                        _ => {}
                     }
                     continue;
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+            }
+
+            let mut tmp = [MaybeUninit::uninit(); MAX_PLAINTEXT];
+            let mut incoming = ReadBuf::uninit(&mut tmp);
+            std::task::ready!(Pin::new(&mut this.io).poll_read(cx, &mut incoming))?;
+            if incoming.filled().is_empty() {
+                this.inbound_closed = true;
+            } else {
+                this.raw_in.extend_from_slice(incoming.filled());
             }
         }
     }
@@ -620,52 +617,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MiniTls<S> {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        // Flush pending encrypted output first.
-        match drain_pending(this, cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        // Encrypt the caller's chunk into a fresh record, buffer it, flush inline.
-        let rec = match this
-            .send
-            .as_mut()
-            .and_then(|c| c.encrypt(CT_APPLICATION_DATA, CT_APPLICATION_DATA, buf).ok())
-        {
-            Some(r) => r,
-            None => {
-                return Poll::Ready(Err(io::Error::other("tls closed")))
-            }
-        };
-        this.write_pending.extend(rec);
-        // Try to write immediately; the data is safely queued either way.
-        let _ = drain_pending(this, cx);
-        Poll::Ready(Ok(buf.len()))
+        let this = &mut *self;
+        if this.want_close_sent {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+
+        std::task::ready!(drain_pending(this, cx))?;
+        let n = buf.len().min(MAX_PLAINTEXT);
+        this.send
+            .encrypt(CT_APPLICATION_DATA, &buf[..n], &mut this.write_pending)
+            .map_err(io::Error::other)?;
+        // If the socket blocks, the remainder stays queued until the next poll.
+        if let Poll::Ready(Err(e)) = drain_pending(this, cx) {
+            return Poll::Ready(Err(e));
+        }
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        match drain_pending(this, cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut this.io).poll_flush(cx),
-            other => other,
-        }
+        std::task::ready!(drain_pending(this, cx))?;
+        Pin::new(&mut this.io).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        std::task::ready!(drain_pending(this, cx))?;
         if !this.want_close_sent {
-            if let Some(c) = this.send.as_mut() {
-                if let Ok(rec) = c.encrypt(CT_APPLICATION_DATA, CT_ALERT, &[0x01, 0x00]) {
-                    this.write_pending.extend(rec);
-                }
-            }
+            this.send
+                .encrypt(CT_ALERT, &[0x01, 0x00], &mut this.write_pending)
+                .map_err(io::Error::other)?;
             this.want_close_sent = true;
+            std::task::ready!(drain_pending(this, cx))?;
         }
-        match drain_pending(this, cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut this.io).poll_shutdown(cx),
-            other => other,
-        }
+        Pin::new(&mut this.io).poll_shutdown(cx)
     }
 }
 
@@ -674,17 +662,15 @@ fn drain_pending<S: AsyncWrite + Unpin>(
     this: &mut MiniTls<S>,
     cx: &mut TaskContext<'_>,
 ) -> Poll<io::Result<()>> {
-    while !this.write_pending.is_empty() {
-        match Pin::new(&mut this.io).poll_write(cx, this.write_pending.make_contiguous()) {
-            Poll::Ready(Ok(0)) => {
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::WriteZero, "tls write")))
-            }
-            Poll::Ready(Ok(n)) => {
-                this.write_pending.drain(..n);
-            }
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
+    while this.write_offset < this.write_pending.len() {
+        let pending = &this.write_pending[this.write_offset..];
+        let n = std::task::ready!(Pin::new(&mut this.io).poll_write(cx, pending))?;
+        if n == 0 {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::WriteZero, "tls write")));
         }
+        this.write_offset += n;
     }
+    this.write_pending.clear();
+    this.write_offset = 0;
     Poll::Ready(Ok(()))
 }

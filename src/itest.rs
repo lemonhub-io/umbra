@@ -153,6 +153,7 @@ async fn fixture_fp(fingerprint: Option<&str>) -> Fixture {
         pinned_cert_sha256: Some(hex::encode(pin)),
         insecure: None,
         fingerprint: fingerprint.map(String::from),
+        first_flight: None,
         server_plain: None,
         udp_timeout_secs: Some(60),
     };
@@ -283,6 +284,88 @@ async fn test_http_connect() {
     assert_eq!(&buf[..n], b"via-http");
 }
 
+#[tokio::test]
+async fn test_http_forward_sends_before_status() {
+    tls::install_provider();
+    let dir = tmpdir();
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    let pin = server::tls::generate_self_signed("localhost", &cert, &key).unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(server::tls::server_config(&cert, &key).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let local_port = free_port().await;
+    let proxy = tokio::spawn(client::run(ClientConfig {
+        listen: format!("127.0.0.1:{local_port}"),
+        server: server_addr.to_string(),
+        password: PASSWORD.into(),
+        sni: Some("localhost".into()),
+        pinned_cert_sha256: Some(hex::encode(pin)),
+        insecure: None,
+        fingerprint: None,
+        first_flight: Some(true),
+        server_plain: None,
+        udp_timeout_secs: None,
+    }));
+
+    let headers = format!(
+        "HTTP/1.1\r\nHost: example.test\r\nX-Pad: {}\r\n\r\n",
+        "x".repeat(16_280),
+    );
+    let request = format!("GET http://example.test/path {headers}");
+    let expected_head = format!("GET /path {headers}");
+    let expected_addr = Address::Domain("example.test".into(), 80);
+    assert!(request.len() <= 16 * 1024);
+    assert!(proto::AUTH_HEADER_LEN + 1 + expected_addr.encoded_len() + expected_head.len() > 16 * 1024);
+    let body: Vec<u8> = (0..32 * 1024).map(|n| n as u8).collect();
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len(),
+    )
+    .into_bytes();
+    response.extend_from_slice(&body);
+    let expected_response = response.clone();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        wait_port(local_port).await;
+        let mut local = TcpStream::connect(("127.0.0.1", local_port)).await.unwrap();
+        local.write_all(request.as_bytes()).await.unwrap();
+
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut upstream = acceptor.accept(socket).await.unwrap();
+        let exporter = tls::exporter(upstream.get_ref().1).unwrap();
+        let replay = tokio::sync::Mutex::new(proto::ReplayCache::new());
+        let key = proto::derive_key(PASSWORD);
+        let (verdict, _) = proto::read_auth_header(&mut upstream, &[key], &exporter, &replay)
+            .await
+            .unwrap();
+        let proto::HeaderVerdict::Valid { user: 0, nonce } = verdict else {
+            panic!("CONNECT authentication failed");
+        };
+        // The client must send the protected request before receiving the status.
+        let request = proto::read_request_body(&mut upstream, &key, &exporter, &nonce)
+            .await
+            .unwrap();
+        let proto::Request::Connect { addr, initial_data: Some(data) } = request else {
+            panic!("client did not send protected CONNECT data");
+        };
+        assert_eq!(addr, expected_addr);
+        assert_eq!(data, expected_head.as_bytes());
+        upstream.write_u8(proto::STATUS_OK).await.unwrap();
+        let tag = proto::connect_status_tag(&key, &exporter, &nonce, proto::STATUS_OK);
+        upstream.write_all(&tag).await.unwrap();
+        upstream.write_all(&response).await.unwrap();
+        upstream.shutdown().await.unwrap();
+
+        let mut received_response = vec![0; expected_response.len()];
+        local.read_exact(&mut received_response).await.unwrap();
+        assert_eq!(received_response, expected_response);
+    })
+    .await
+    .expect("HTTP request did not arrive before connection status");
+    proxy.abort();
+}
+
 /// A raw TLS client (no Umbra auth) must receive the cover site's response —
 /// this is the core anti-probing guarantee.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -298,6 +381,7 @@ async fn test_probe_gets_cover() {
         pinned_cert_sha256: Some(f.cert_pin_hex.clone()),
         insecure: None,
         fingerprint: None,
+        first_flight: None,
         server_plain: None,
         udp_timeout_secs: None,
     };
@@ -344,6 +428,7 @@ async fn test_replay_gets_cover() {
         pinned_cert_sha256: Some(f.cert_pin_hex.clone()),
         insecure: None,
         fingerprint: None,
+        first_flight: None,
         server_plain: None,
         udp_timeout_secs: None,
     };
@@ -405,6 +490,7 @@ async fn test_wrong_password_gets_cover() {
         pinned_cert_sha256: Some(f.cert_pin_hex.clone()),
         insecure: None,
         fingerprint: None,
+        first_flight: None,
         server_plain: None,
         udp_timeout_secs: None,
     };
@@ -568,6 +654,7 @@ async fn test_plain_transport() {
         pinned_cert_sha256: Some(hex::encode(tpin)),
         insecure: None,
         fingerprint: Some("chrome".into()),
+        first_flight: None,
         server_plain: Some(true),
         udp_timeout_secs: Some(60),
     };

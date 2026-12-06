@@ -882,6 +882,7 @@ name = "umbra-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "hex",
  "hmac",
@@ -905,6 +906,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hmac",
+ "ring",
  "rustls",
  "sha2",
  "subtle",

@@ -31,6 +31,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use hmac::{Hmac, Mac};
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::fmt;
@@ -53,6 +54,8 @@ pub const EXPORTER_LEN: usize = 32;
 
 const KEY_DERIVE_CTX: &[u8] = b"umbra/1/key";
 const AUTH_CTX: &[u8] = b"umbra/1/auth";
+const CONNECT_DATA_CTX: &[u8] = b"umbra/1/connect-data";
+const CONNECT_STATUS_CTX: &[u8] = b"umbra/1/connect-status";
 
 /// Accepted clock skew for the auth timestamp (both directions).
 pub const REPLAY_WINDOW: Duration = Duration::from_secs(120);
@@ -61,6 +64,10 @@ const NONCE_TTL: Duration = Duration::from_secs(600);
 
 pub const CMD_CONNECT: u8 = 0x01;
 pub const CMD_UDP_ASSOCIATE: u8 = 0x02;
+pub const CMD_CONNECT_DATA: u8 = 0x03;
+pub const MAX_CONNECT_DATA: usize = 20 * 1024;
+const MAX_ENCODED_ADDRESS: usize = 1 + 1 + 255 + 2;
+const CONNECT_TAG_LEN: usize = 16;
 
 pub const STATUS_OK: u8 = 0x00;
 pub const STATUS_UNREACHABLE: u8 = 0x01;
@@ -295,8 +302,7 @@ pub fn build_request(
 
 /// What the server decided about the fixed header it read.
 pub enum HeaderVerdict {
-    /// Valid Umbra client; carries the index into the server's key list.
-    Valid(usize),
+    Valid { user: usize, nonce: [u8; NONCE_LEN] },
     /// Not Umbra — splice `buf[..len]` (what we already read) to the cover site.
     Fallback,
 }
@@ -351,17 +357,113 @@ pub async fn read_auth_header<R: AsyncRead + Unpin>(
         tracing::debug!("replay rejected: {e}");
         return Ok((HeaderVerdict::Fallback, buf));
     }
-    Ok((HeaderVerdict::Valid(user), buf))
+    Ok((HeaderVerdict::Valid { user, nonce }, buf))
 }
 
-/// Read cmd + address after a valid auth header.
-pub async fn read_request_body<R: AsyncRead + Unpin>(r: &mut R) -> Result<(u8, Address)> {
-    let cmd = r.read_u8().await?;
-    if cmd != CMD_CONNECT && cmd != CMD_UDP_ASSOCIATE {
-        bail!("unknown cmd {cmd:#x}");
+/// Key a single AEAD message with the session exporter and the fresh auth nonce.
+fn connect_data_key(
+    key: &[u8; 32],
+    exporter: &[u8],
+    nonce: &[u8; NONCE_LEN],
+) -> Result<LessSafeKey> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(CONNECT_DATA_CTX);
+    mac.update(exporter);
+    mac.update(nonce);
+    let key = mac.finalize().into_bytes();
+    let key = UnboundKey::new(&aead::CHACHA20_POLY1305, &key)
+        .map_err(|_| anyhow!("invalid CONNECT data key"))?;
+    Ok(LessSafeKey::new(key))
+}
+
+/// Protect the destination and initial bytes from the fallback origin even
+/// when the server rejects authentication and forwards the received stream.
+pub fn build_connect_data(
+    key: &[u8; 32],
+    exporter: &[u8],
+    nonce: &[u8; NONCE_LEN],
+    addr: &Address,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(payload.len() <= MAX_CONNECT_DATA, "CONNECT data too large");
+    let mut request = build_auth_header(key, exporter, nonce);
+    let ciphertext_len = addr.encoded_len() + payload.len() + CONNECT_TAG_LEN;
+    request.push(CMD_CONNECT_DATA);
+    request.extend_from_slice(&(ciphertext_len as u16).to_be_bytes());
+    let start = request.len();
+    addr.encode(&mut request);
+    request.extend_from_slice(payload);
+    let tag = connect_data_key(key, exporter, nonce)?
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key([0; 12]),
+            Aad::from([CMD_CONNECT_DATA]),
+            &mut request[start..],
+        )
+        .map_err(|_| anyhow!("could not seal CONNECT data"))?;
+    request.extend_from_slice(tag.as_ref());
+    Ok(request)
+}
+
+pub enum Request {
+    Connect { addr: Address, initial_data: Option<Vec<u8>> },
+    UdpAssociate,
+}
+
+pub fn connect_status_tag(
+    key: &[u8; 32],
+    exporter: &[u8],
+    nonce: &[u8; NONCE_LEN],
+    status: u8,
+) -> [u8; TAG_LEN] {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(CONNECT_STATUS_CTX);
+    mac.update(exporter);
+    mac.update(nonce);
+    mac.update(&[status]);
+    mac.finalize().into_bytes().into()
+}
+
+/// Read a command and any initial data after a valid auth header.
+pub async fn read_request_body<R: AsyncRead + Unpin>(
+    r: &mut R,
+    key: &[u8; 32],
+    exporter: &[u8],
+    nonce: &[u8; NONCE_LEN],
+) -> Result<Request> {
+    match r.read_u8().await? {
+        CMD_CONNECT => Ok(Request::Connect {
+            addr: Address::decode(r).await?,
+            initial_data: None,
+        }),
+        CMD_UDP_ASSOCIATE => {
+            Address::decode(r).await?;
+            Ok(Request::UdpAssociate)
+        }
+        CMD_CONNECT_DATA => {
+            let len = r.read_u16().await? as usize;
+            anyhow::ensure!(
+                (CONNECT_TAG_LEN..=MAX_ENCODED_ADDRESS + MAX_CONNECT_DATA + CONNECT_TAG_LEN)
+                    .contains(&len),
+                "invalid CONNECT data length"
+            );
+            let mut ciphertext = vec![0; len];
+            r.read_exact(&mut ciphertext).await?;
+            let mut plaintext: &[u8] = connect_data_key(key, exporter, nonce)?
+                .open_in_place(
+                    Nonce::assume_unique_for_key([0; 12]),
+                    Aad::from([CMD_CONNECT_DATA]),
+                    &mut ciphertext,
+                )
+                .map_err(|_| anyhow!("could not open CONNECT data"))?;
+            let addr = Address::decode_slice(&mut plaintext)?;
+            anyhow::ensure!(plaintext.len() <= MAX_CONNECT_DATA, "CONNECT data too large");
+            Ok(Request::Connect {
+                addr,
+                initial_data: Some(plaintext.to_vec()),
+            })
+        }
+        cmd => bail!("unknown cmd {cmd:#x}"),
     }
-    let addr = Address::decode(r).await?;
-    Ok((cmd, addr))
 }
 
 /// One framed UDP datagram on the wire: [atyp][addr][port][u16 len][payload].

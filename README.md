@@ -66,15 +66,30 @@ client -> server:
   [32]  nonce                    random
   u64be timestamp                unix seconds
   [32]  auth_tag                 HMAC-SHA256(key, "umbra/1/auth" || exporter || nonce || ts)
-  u8    cmd                      0x01 CONNECT | 0x02 UDP_ASSOCIATE
-  addr  atyp + address + u16be port   (atyp: 0x01 ipv4, 0x03 domain, 0x04 ipv6)
+  u8    cmd                      0x01 CONNECT | 0x02 UDP_ASSOCIATE | 0x03 CONNECT_DATA
+  addr  atyp + address + port    CONNECT and UDP_ASSOCIATE
+  u16be len + data               CONNECT_DATA only
 
 server -> client:
   u8    status                   0x00 ok | 0x01 unreachable
+  [32]  status_tag               CONNECT_DATA only
 
 then: CONNECT   -> raw bidirectional stream
       UDP_ASSOC -> framed datagrams [addr][u16be len][payload]
 ```
+
+CONNECT_DATA carries the destination and up to 20 KiB of buffered HTTP data
+in a single ChaCha20-Poly1305 ciphertext after the TLS handshake. Its key is
+HMAC-SHA256 over `"umbra/1/connect-data" || exporter || nonce` with the user key.
+The command byte is associated data. The record uses an all-zero AEAD nonce
+with the per-request key. The server authenticates the request before opening
+the ciphertext. The client verifies the status tag before sending more bytes.
+The tag is HMAC-SHA256 over `"umbra/1/connect-status" || exporter || nonce || status`
+with the same user key.
+
+After upgrading the server, set `first_flight = true` in the client TOML to
+enable this extension. It saves the CONNECT-status round trip when the HTTP
+proxy already has a request to forward.
 
 Key derivation: `key = SHA256("umbra/1/key" || password)`.
 Config stores passphrases; keys are never on disk.

@@ -3,17 +3,18 @@
 
 use anyhow::{bail, Context, Result};
 use std::collections::{hash_map::Entry, HashMap};
+use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{copy_bidirectional, split, AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{copy_bidirectional, join, split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
-use umbra_core::proto::{self, Address, HeaderVerdict, ReplayCache, UdpPacket};
+use umbra_core::proto::{self, Address, HeaderVerdict, ReplayCache, Request, UdpPacket};
 use umbra_core::tls::exporter;
 
 use crate::config::ServerConfig;
@@ -122,20 +123,28 @@ where
 
     match verdict {
         HeaderVerdict::Fallback => splice_fallback(io, &shared.fallback, consumed).await,
-        HeaderVerdict::Valid(user) => {
-            let (cmd, addr) = match proto::read_request_body(&mut io).await {
-                Ok(v) => v,
-                Err(_) => {
+        HeaderVerdict::Valid { user, nonce } => {
+            let read = proto::read_request_body(&mut io, &shared.keys[user], &exporter, &nonce);
+            let request = match timeout(HANDSHAKE_TIMEOUT, read).await {
+                Ok(Ok(request)) => request,
+                _ => {
                     // Authed but malformed — splice anyway, never reveal.
                     return splice_fallback(io, &shared.fallback, Vec::new()).await;
                 }
             };
             let uname = shared.user_names.get(user).map(String::as_str).unwrap_or("?");
-            tracing::info!("user={uname} cmd={cmd:#x} target={addr}");
-            match cmd {
-                proto::CMD_CONNECT => serve_connect(io, addr).await,
-                proto::CMD_UDP_ASSOCIATE => serve_udp(io, shared.udp_timeout).await,
-                _ => unreachable!(),
+            match request {
+                Request::Connect { addr, initial_data } => {
+                    tracing::info!("user={uname} target={addr}");
+                    serve_connect(io, addr, initial_data, |status| {
+                        proto::connect_status_tag(&shared.keys[user], &exporter, &nonce, status)
+                    })
+                    .await
+                }
+                Request::UdpAssociate => {
+                    tracing::info!("user={uname} UDP associate");
+                    serve_udp(io, shared.udp_timeout).await
+                }
             }
         }
     }
@@ -159,7 +168,12 @@ where
     Ok(())
 }
 
-async fn serve_connect<S>(mut io: S, addr: Address) -> Result<()>
+async fn serve_connect<S>(
+    mut io: S,
+    addr: Address,
+    initial_data: Option<Vec<u8>>,
+    status_tag: impl FnOnce(u8) -> [u8; proto::TAG_LEN],
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -171,17 +185,27 @@ where
             break;
         }
     }
-    let mut target = match target {
-        Some(t) => t,
-        None => {
-            io.write_all(&[proto::STATUS_UNREACHABLE]).await?;
-            return Ok(());
-        }
+    let status = if target.is_some() {
+        proto::STATUS_OK
+    } else {
+        proto::STATUS_UNREACHABLE
+    };
+    let mut response = [status; 1 + proto::TAG_LEN];
+    let response_len = if initial_data.is_some() {
+        response[1..].copy_from_slice(&status_tag(status));
+        response.len()
+    } else {
+        1
+    };
+    io.write_all(&response[..response_len]).await?;
+    io.flush().await?;
+    let Some(mut target) = target else {
+        return Ok(());
     };
     let _ = target.set_nodelay(true);
-    io.write_all(&[proto::STATUS_OK]).await?;
-    io.flush().await?;
-    let _ = copy_bidirectional(&mut io, &mut target).await;
+    let (rd, wr) = split(io);
+    let mut relay = join(Cursor::new(initial_data.unwrap_or_default()).chain(rd), wr);
+    let _ = copy_bidirectional(&mut relay, &mut target).await;
     Ok(())
 }
 
