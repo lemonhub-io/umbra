@@ -1,71 +1,23 @@
-//! TLS plumbing: configs, cert loading, pinning/verifier logic, exporter.
-
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::Resumption;
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
-use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
-
-/// Install the ring crypto provider (idempotent).
-pub fn install_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-/// The TLS exporter (RFC 5705 / RFC 8446 §7.5) binds our auth header to the
-/// exact TLS session it rides in — this is what makes replayed headers useless.
-pub fn exporter(conn: &impl Exportable) -> Result<[u8; crate::proto::EXPORTER_LEN]> {
-    conn.keying_material(crate::proto::EXPORTER_LABEL.as_bytes(), None)
-}
-
-pub trait Exportable {
-    fn keying_material(
-        &self,
-        label: &[u8],
-        context: Option<&[u8]>,
-    ) -> Result<[u8; crate::proto::EXPORTER_LEN]>;
-}
-
-impl Exportable for rustls::ServerConnection {
-    fn keying_material(
-        &self,
-        label: &[u8],
-        context: Option<&[u8]>,
-    ) -> Result<[u8; crate::proto::EXPORTER_LEN]> {
-        let mut out = [0u8; crate::proto::EXPORTER_LEN];
-        self.export_keying_material(&mut out, label, context)
-            .map_err(|e| anyhow!("tls exporter: {e}"))?;
-        Ok(out)
-    }
-}
-
-impl Exportable for rustls::ClientConnection {
-    fn keying_material(
-        &self,
-        label: &[u8],
-        context: Option<&[u8]>,
-    ) -> Result<[u8; crate::proto::EXPORTER_LEN]> {
-        let mut out = [0u8; crate::proto::EXPORTER_LEN];
-        self.export_keying_material(&mut out, label, context)
-            .map_err(|e| anyhow!("tls exporter: {e}"))?;
-        Ok(out)
-    }
-}
+use umbra_core::proto::EXPORTER_LEN;
+use umbra_core::tls::Exportable;
 
 impl<S> Exportable for crate::mtls::MiniTls<S> {
     fn keying_material(
         &self,
         label: &[u8],
         context: Option<&[u8]>,
-    ) -> Result<[u8; crate::proto::EXPORTER_LEN]> {
-        let v = self.export(label, context, crate::proto::EXPORTER_LEN)?;
-        let mut out = [0u8; crate::proto::EXPORTER_LEN];
+    ) -> Result<[u8; EXPORTER_LEN]> {
+        let v = self.export(label, context, EXPORTER_LEN)?;
+        let mut out = [0u8; EXPORTER_LEN];
         out.copy_from_slice(&v);
         Ok(out)
     }
@@ -84,35 +36,6 @@ pub fn client_verify(cfg: &crate::config::ClientConfig) -> Result<crate::mtls::V
         return Ok(crate::mtls::Verify::Pinned(pin));
     }
     Ok(crate::mtls::Verify::WebPki)
-}
-
-fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let f = File::open(path).with_context(|| format!("open cert {}", path.display()))?;
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(f))
-        .collect::<Result<_, _>>()
-        .with_context(|| format!("parse certs in {}", path.display()))?;
-    anyhow::ensure!(!certs.is_empty(), "no certificates in {}", path.display());
-    Ok(certs)
-}
-
-fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-    let f = File::open(path).with_context(|| format!("open key {}", path.display()))?;
-    rustls_pemfile::private_key(&mut BufReader::new(f))
-        .with_context(|| format!("parse key in {}", path.display()))?
-        .ok_or_else(|| anyhow!("no private key in {}", path.display()))
-}
-
-/// Server-side TLS: real certificate, ALPN http/1.1 (the cover site speaks
-/// plain HTTP behind us), session tickets enabled for fast reconnects.
-pub fn server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig>> {
-    let certs = load_certs(cert_path)?;
-    let key = load_key(key_path)?;
-    let mut cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("invalid cert/key pair")?;
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(cfg))
 }
 
 /// Accept a cert only if the leaf's SHA-256 matches the pin, while still
@@ -256,15 +179,4 @@ pub fn client_config(cfg: &crate::config::ClientConfig) -> Result<Arc<ClientConf
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     cfg.resumption = Resumption::in_memory_sessions(256);
     Ok(Arc::new(cfg))
-}
-
-/// Create a self-signed cert pair and write them to disk (test/bootstrap use).
-pub fn generate_self_signed(cn: &str, cert_path: &Path, key_path: &Path) -> Result<[u8; 32]> {
-    let rcgen::CertifiedKey { cert, key_pair } =
-        rcgen::generate_simple_self_signed(vec![cn.to_string()]).context("rcgen")?;
-    let pem = cert.pem();
-    std::fs::write(cert_path, &pem).with_context(|| format!("write {}", cert_path.display()))?;
-    std::fs::write(key_path, key_pair.serialize_pem())
-        .with_context(|| format!("write {}", key_path.display()))?;
-    Ok(Sha256::digest(cert.der().as_ref()).into())
 }

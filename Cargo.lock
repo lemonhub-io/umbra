@@ -867,16 +867,27 @@ name = "umbra"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64",
+ "clap",
+ "hex",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "umbra-client",
+ "umbra-core",
+ "umbra-server",
+]
+
+[[package]]
+name = "umbra-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "clap",
  "hex",
  "hmac",
  "rand",
- "rcgen",
  "ring",
  "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
  "serde",
  "sha2",
  "subtle",
@@ -884,8 +895,43 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "tracing",
- "tracing-subscriber",
+ "umbra-core",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "umbra-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hmac",
+ "rustls",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "umbra-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "clap",
+ "hex",
+ "rand",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "umbra-core",
 ]
 
 [[package]]

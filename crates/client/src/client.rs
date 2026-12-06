@@ -9,10 +9,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use umbra_core::proto::{self, Address};
+use umbra_core::tls::exporter;
 
 use crate::config::ClientConfig;
 use crate::mtls::MiniConnector;
-use crate::proto::{self, Address};
 use crate::tls;
 
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -101,7 +102,7 @@ impl Connector {
                 Err(_) => bail!("tls handshake timed out"),
             };
             tracing::debug!("uplink established (resumed={})", t.resumed());
-            let e = tls::exporter(&t)?;
+            let e = exporter(&t)?;
             (Box::new(t) as DynStream, e)
         } else {
             let t = match timeout(
@@ -118,7 +119,7 @@ impl Connector {
                 Ok(Err(e)) => return Err(e).context("tls handshake"),
                 Err(_) => bail!("tls handshake timed out"),
             };
-            let e = tls::exporter(t.get_ref().1)?;
+            let e = exporter(t.get_ref().1)?;
             (Box::new(t) as DynStream, e)
         };
 

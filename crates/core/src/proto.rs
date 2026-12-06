@@ -38,6 +38,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 pub const VERSION: u8 = 0x01;
@@ -313,7 +314,7 @@ pub async fn read_auth_header<R: AsyncRead + Unpin>(
     r: &mut R,
     keys: &[[u8; 32]],
     exporter: &[u8],
-    replay: &mut ReplayCache,
+    replay: &Mutex<ReplayCache>,
 ) -> Result<(HeaderVerdict, Vec<u8>)> {
     let mut buf = vec![0u8; AUTH_HEADER_LEN];
     let mut filled = 0usize;
@@ -346,7 +347,7 @@ pub async fn read_auth_header<R: AsyncRead + Unpin>(
         Some(i) => i,
         None => return Ok((HeaderVerdict::Fallback, buf)),
     };
-    if let Err(e) = replay.check(&nonce, ts) {
+    if let Err(e) = replay.lock().await.check(&nonce, ts) {
         tracing::debug!("replay rejected: {e}");
         return Ok((HeaderVerdict::Fallback, buf));
     }

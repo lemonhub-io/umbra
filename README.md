@@ -1,6 +1,7 @@
 # Umbra
 
-A probe-resistant, replay-immune TLS proxy protocol in a single Rust binary.
+A probe-resistant, replay-immune TLS proxy protocol with separate Rust client
+and server executables.
 
 Umbra tunnels TCP and UDP traffic inside a genuine TLS 1.3 session. To an
 observer — passive or active — the server is indistinguishable from a normal
@@ -16,7 +17,7 @@ authentication is spliced byte-for-byte to a real cover website.
 | UDP relay | yes | partial/absent | yes (native) | **yes — per-destination full-cone NAT sessions** |
 | Transport | own TCP/UDP | TLS/TCP | QUIC/UDP | TLS 1.3/TCP (works where UDP is throttled/blocked) |
 | Reconnect latency | 0-RTT cipher | 2-RTT TLS | 0/1-RTT QUIC | **1-RTT via TLS resumption** |
-| Deployment | simple | needs real cert | simple | **one binary, one TOML file, cert-pinning bootstrap** |
+| Deployment | simple | needs real cert | simple | **one binary and one TOML file per host, cert-pinning bootstrap** |
 
 ### The replay problem
 
@@ -45,7 +46,7 @@ ClientHello carries the TLS library's fingerprint (rustls/Go/OpenSSL all
 look different from a browser), and censors fingerprint servers the same
 way. Umbra solves both sides:
 
-- **Client**: Umbra ships its own minimal TLS 1.3 client (`src/mtls/`) that
+- **Client**: Umbra ships its own minimal TLS 1.3 client (`crates/client/src/mtls/`) that
   writes the ClientHello byte-for-byte like Chrome — GREASE values in every
   position Chrome greases (including the same GREASE group shared between
   `supported_groups` and `key_share`, the detail strict stacks like OpenSSL
@@ -80,22 +81,28 @@ Config stores passphrases; keys are never on disk.
 
 ## Quick start
 
-Build:
+```bash
+cargo build --release -p umbra-server
+cargo build --release -p umbra-client
+```
 
-```
-cargo build --release
-```
+Each command builds the matching executable in `target/release/`. Copy that
+executable and its TOML configuration to the machine running that role.
+If you use the combined `umbra` command, build it with
+`cargo build --release -p umbra`.
 
 ### Server
 
 ```bash
 # testing: self-signed cert
-./umbra gencert --cn example.com --cert cert.pem --key key.pem
+./target/release/umbra-server gencert --cn example.com --cert cert.pem --key key.pem
 # -> prints pinned_cert_sha256 for the client config
 
 # production: use a real cert (Let's Encrypt) and run nginx on the fallback port
-./umbra server -c server.toml
+./target/release/umbra-server -c server.toml
 ```
+
+Run `umbra-server genkey` to generate a passphrase for both configurations.
 
 `server.toml` — see `examples/server.toml`:
 
@@ -135,7 +142,7 @@ pinned_cert_sha256 = "<hex printed by gencert>"
 ```
 
 ```bash
-./umbra client -c client.toml
+./target/release/umbra-client -c client.toml
 # then point anything at 127.0.0.1:1080
 curl --socks5-hostname 127.0.0.1:1080 https://example.org
 curl -x http://127.0.0.1:1080 http://example.org
@@ -193,20 +200,11 @@ The inbound port auto-detects SOCKS5 (incl. UDP ASSOCIATE) and HTTP CONNECT
 ## Layout
 
 ```
-src/proto.rs    wire format, auth, replay cache, UDP framing
-src/mtls/       mini TLS 1.3 client — Chrome-fingerprinted ClientHello,
-                key schedule, record layer, cert verify, resumption, exporter
-src/tls.rs      rustls configs, cert pinning, exporter binding
-src/server.rs   accept loop, verdict, cover splice, TCP/UDP dispatch
-src/client.rs   uplink connector, session resumption, inbound dispatch
-src/socks.rs    SOCKS5 CONNECT + UDP ASSOCIATE
-src/http.rs     HTTP CONNECT + absolute-URI forward proxy
-src/config.rs   TOML config
-src/itest.rs    end-to-end tests (proxy paths + anti-probing properties)
-examples/       annotated server/client configs
+crates/client/  SOCKS5 and HTTP inbound, TLS uplink, certificate verification
+crates/server/  TLS listener, authentication, fallback, TCP/UDP relay
+crates/core/    wire format, authentication primitives, TLS exporter
+src/            combined CLI and end-to-end tests
+examples/       annotated server and client configs
 ```
 
-Tests: `cargo test` — 13 end-to-end tests covering proxied TCP/UDP, HTTP
-CONNECT, plain-transport terminator deployments, OpenSSL interop for the
-mimicked ClientHello, and the three anti-probing guarantees (garbage,
-replayed header, wrong password all receive the cover site).
+Run `cargo test --workspace` for protocol, relay, and TLS interoperability tests.

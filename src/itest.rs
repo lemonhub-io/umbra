@@ -11,8 +11,10 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-use crate::proto::Address;
-use crate::{client, config, proto, server, tls};
+use umbra_client::{self as client, ClientConfig};
+use umbra_core::proto::{self, Address};
+use umbra_core::tls;
+use umbra_server::{self as server, ServerConfig, UserEntry};
 
 const PASSWORD: &str = "test-secret";
 
@@ -123,19 +125,19 @@ async fn fixture_fp(fingerprint: Option<&str>) -> Fixture {
     let dir = tmpdir();
     let cert = dir.join("cert.pem");
     let key = dir.join("key.pem");
-    let pin = tls::generate_self_signed("localhost", &cert, &key).unwrap();
+    let pin = server::tls::generate_self_signed("localhost", &cert, &key).unwrap();
 
     let server_port = free_port().await;
     let socks_port = free_port().await;
     let cover_port = spawn_cover().await.unwrap();
 
-    let scfg = config::ServerConfig {
+    let scfg = ServerConfig {
         listen: format!("127.0.0.1:{server_port}"),
         transport: None,
         cert: Some(cert.to_string_lossy().into()),
         key: Some(key.to_string_lossy().into()),
         fallback: format!("127.0.0.1:{cover_port}"),
-        users: vec![config::UserEntry {
+        users: vec![UserEntry {
             name: "u1".into(),
             password: PASSWORD.into(),
         }],
@@ -143,7 +145,7 @@ async fn fixture_fp(fingerprint: Option<&str>) -> Fixture {
     };
     tokio::spawn(server::run(scfg));
 
-    let ccfg = config::ClientConfig {
+    let ccfg = ClientConfig {
         listen: format!("127.0.0.1:{socks_port}"),
         server: format!("127.0.0.1:{server_port}"),
         password: PASSWORD.into(),
@@ -288,7 +290,7 @@ async fn test_probe_gets_cover() {
     tls::install_provider();
     let f = fixture().await;
 
-    let cfg = config::ClientConfig {
+    let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
         server: format!("127.0.0.1:{}", f.server_port),
         password: "wrong-or-unused".into(),
@@ -300,7 +302,7 @@ async fn test_probe_gets_cover() {
         udp_timeout_secs: None,
     };
     let connector =
-        tokio_rustls::TlsConnector::from(tls::client_config(&cfg).unwrap());
+        tokio_rustls::TlsConnector::from(client::tls::client_config(&cfg).unwrap());
     let tcp = TcpStream::connect(("127.0.0.1", f.server_port)).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap().to_owned();
     let mut t = connector.connect(name, tcp).await.unwrap();
@@ -334,7 +336,7 @@ async fn test_replay_gets_cover() {
 
     // Manually replay the *same request bytes* on a new TLS session:
     // rebuild what a "captured" header looks like by making one ourselves.
-    let cfg = config::ClientConfig {
+    let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
         server: format!("127.0.0.1:{}", f.server_port),
         password: PASSWORD.into(),
@@ -346,7 +348,7 @@ async fn test_replay_gets_cover() {
         udp_timeout_secs: None,
     };
     let connector =
-        tokio_rustls::TlsConnector::from(tls::client_config(&cfg).unwrap());
+        tokio_rustls::TlsConnector::from(client::tls::client_config(&cfg).unwrap());
 
     // Session A: produce a real request, learn its header bytes.
     let (hdr_bytes, http_probe_port) = {
@@ -395,7 +397,7 @@ async fn test_wrong_password_gets_cover() {
     let echo_port = spawn_tcp_echo().await.unwrap();
     let f = fixture().await;
 
-    let cfg = config::ClientConfig {
+    let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
         server: format!("127.0.0.1:{}", f.server_port),
         password: "definitely-wrong".into(),
@@ -407,7 +409,7 @@ async fn test_wrong_password_gets_cover() {
         udp_timeout_secs: None,
     };
     let connector =
-        tokio_rustls::TlsConnector::from(tls::client_config(&cfg).unwrap());
+        tokio_rustls::TlsConnector::from(client::tls::client_config(&cfg).unwrap());
     let tcp = TcpStream::connect(("127.0.0.1", f.server_port)).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap().to_owned();
     let mut t = connector.connect(name, tcp).await.unwrap();
@@ -482,7 +484,7 @@ fn spawn_terminator(
     key: &Path,
     backend_port: u16,
 ) -> tokio::task::JoinHandle<u16> {
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls::server_config(cert, key).unwrap());
+    let acceptor = tokio_rustls::TlsAcceptor::from(server::tls::server_config(cert, key).unwrap());
     tokio::spawn(async move {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
@@ -515,13 +517,13 @@ async fn test_plain_transport() {
     let server_port = free_port().await;
     let cover_port = spawn_cover().await.unwrap();
 
-    let scfg = config::ServerConfig {
+    let scfg = ServerConfig {
         listen: format!("127.0.0.1:{server_port}"),
         transport: Some("plain".into()),
         cert: None,
         key: None,
         fallback: format!("127.0.0.1:{cover_port}"),
-        users: vec![config::UserEntry {
+        users: vec![UserEntry {
             name: "u1".into(),
             password: PASSWORD.into(),
         }],
@@ -555,10 +557,10 @@ async fn test_plain_transport() {
     let dir = tmpdir();
     let tcert = dir.join("tcert.pem");
     let tkey = dir.join("tkey.pem");
-    let tpin = tls::generate_self_signed("localhost", &tcert, &tkey).unwrap();
+    let tpin = server::tls::generate_self_signed("localhost", &tcert, &tkey).unwrap();
     let term_port = spawn_terminator(&tcert, &tkey, server_port).await.unwrap();
     let socks_port = free_port().await;
-    let ccfg = config::ClientConfig {
+    let ccfg = ClientConfig {
         listen: format!("127.0.0.1:{socks_port}"),
         server: format!("127.0.0.1:{term_port}"),
         password: PASSWORD.into(),
@@ -589,7 +591,7 @@ async fn test_mini_tls_direct() {
     let pin = hex::decode(&f.cert_pin_hex).unwrap();
     let mut pin32 = [0u8; 32];
     pin32.copy_from_slice(&pin);
-    let conn = crate::mtls::MiniConnector::new(crate::mtls::Verify::Pinned(pin32));
+    let conn = client::mtls::MiniConnector::new(client::mtls::Verify::Pinned(pin32));
     let name = rustls::pki_types::ServerName::try_from("localhost")
         .unwrap()
         .to_owned();
@@ -667,7 +669,7 @@ async fn test_openssl_interop() {
         .unwrap();
     wait_port(port).await;
 
-    let conn = crate::mtls::MiniConnector::new(crate::mtls::Verify::Insecure);
+    let conn = client::mtls::MiniConnector::new(client::mtls::Verify::Insecure);
     let name = rustls::pki_types::ServerName::try_from("localhost")
         .unwrap()
         .to_owned();

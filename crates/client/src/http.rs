@@ -6,9 +6,9 @@ use std::time::Duration;
 use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use umbra_core::proto::Address;
 
 use crate::client::Connector;
-use crate::proto::Address;
 
 const HEADER_LIMIT: usize = 16 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);

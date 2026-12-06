@@ -11,7 +11,7 @@ password = "same-passphrase-as-the-server-user"
 # sni = "cdn.example.com"
 
 # Bootstrap without a CA bundle: pin the server leaf cert's SHA-256.
-# `umbra gencert` prints this value for self-signed deployments.
+# `umbra-server gencert` prints this value for self-signed deployments.
 # pinned_cert_sha256 = "0123abcd..."
 
 # ClientHello fingerprint.
