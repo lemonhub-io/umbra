@@ -6,9 +6,11 @@ use rustls::pki_types::ServerName;
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use umbra_core::mux;
 use umbra_core::proto::{self, Address};
 use umbra_core::tcp;
 use umbra_core::tls::exporter;
@@ -27,6 +29,25 @@ const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(120);
 pub trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
 pub type DynStream = Box<dyn AsyncIo>;
+
+pub(super) struct Tunnel {
+    stream: DynStream,
+    uplink: Option<mux::Client>,
+}
+
+impl Tunnel {
+    pub(super) async fn relay(self, downstream: &mut TcpStream) {
+        let Self { mut stream, uplink } = self;
+        if let Some(uplink) = uplink {
+            tokio::select! {
+                () = uplink.closed() => {}
+                _ = copy_bidirectional(downstream, &mut stream) => {}
+            }
+        } else {
+            let _ = copy_bidirectional(downstream, &mut stream).await;
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Connector {
@@ -167,19 +188,22 @@ impl Connector {
     }
 
     /// CONNECT a TCP tunnel to `addr` through the server.
-    pub async fn connect_tcp(&self, addr: &Address) -> Result<DynStream> {
+    pub(super) async fn connect_tcp(&self, addr: &Address) -> Result<Tunnel> {
         self.connect_tcp_with_data(addr, &[]).await
     }
 
     /// Forward buffered data, using the CONNECT extension when configured.
-    pub async fn connect_tcp_with_data(&self, addr: &Address, data: &[u8]) -> Result<DynStream> {
+    pub(super) async fn connect_tcp_with_data(&self, addr: &Address, data: &[u8]) -> Result<Tunnel> {
         match &self.inner.pool {
             Some(pool) => self.multiplexed_tcp(pool, addr, data).await,
-            None => self.session(proto::CMD_CONNECT, addr, data).await,
+            None => Ok(Tunnel {
+                stream: self.session(proto::CMD_CONNECT, addr, data).await?,
+                uplink: None,
+            }),
         }
     }
 
-    async fn multiplexed_tcp(&self, pool: &Pool, addr: &Address, data: &[u8]) -> Result<DynStream> {
+    async fn multiplexed_tcp(&self, pool: &Pool, addr: &Address, data: &[u8]) -> Result<Tunnel> {
         let dummy = Address::V4([0; 4], 0);
         let mut stream = pool
             .open(
@@ -207,7 +231,10 @@ impl Connector {
             stream.write_all(&data[first_flight_len..]).await?;
             stream.flush().await?;
         }
-        Ok(Box::new(stream))
+        Ok(Tunnel {
+            uplink: Some(stream.uplink.clone()),
+            stream: Box::new(stream),
+        })
     }
 
     /// Open a UDP-associate channel (framed datagrams follow the status byte).

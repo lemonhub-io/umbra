@@ -42,6 +42,10 @@ impl Client {
         self.requests.is_closed()
     }
 
+    pub async fn closed(&self) {
+        self.requests.closed().await;
+    }
+
     pub fn same_uplink(&self, other: &Self) -> bool {
         self.requests.same_channel(&other.requests)
     }

@@ -83,7 +83,7 @@ impl Pool {
 
         timeout(open_timeout, async {
             let mut lease = self.reserve(None);
-            let inner = match lease.uplink.open(&dial).await {
+            let (inner, uplink) = match lease.uplink.open(&dial).await {
                 Ok(stream) => stream,
                 Err(first) => {
                     let failed = lease.index;
@@ -97,7 +97,7 @@ impl Pool {
                     })?
                 }
             };
-            Ok(Stream { inner, _lease: lease, _slot: slot })
+            Ok(Stream { inner, uplink, _lease: lease, _slot: slot })
         })
         .await
         .context("opening multiplexed stream timed out")?
@@ -111,7 +111,7 @@ impl Uplink {
         })
     }
 
-    async fn open<T, F>(&self, dial: &impl Fn() -> F) -> Result<mux::Stream>
+    async fn open<T, F>(&self, dial: &impl Fn() -> F) -> Result<(mux::Stream, mux::Client)>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: Future<Output = Result<T>>,
@@ -128,7 +128,7 @@ impl Uplink {
             }
         };
         if let Some(stream) = link.open().await {
-            return Ok(stream);
+            return Ok((stream, link));
         }
         let mut current = self.connection.lock().await;
         if current.as_ref().is_some_and(|cached| cached.same_uplink(&link)) {
@@ -140,6 +140,7 @@ impl Uplink {
 
 pub(super) struct Stream {
     inner: mux::Stream,
+    pub(super) uplink: mux::Client,
     _lease: Lease,
     _slot: OwnedSemaphorePermit,
 }

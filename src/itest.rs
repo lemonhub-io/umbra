@@ -372,6 +372,8 @@ async fn test_http_forward_sends_before_status() {
 
 #[tokio::test]
 async fn test_multiplex_uplink_failure_isolation() {
+    use tokio::time::timeout;
+
     tls::install_provider();
     let f = fixture().await;
     let backend_port = f.server_port;
@@ -417,22 +419,35 @@ async fn test_multiplex_uplink_failure_isolation() {
         }
     });
 
-    tokio::time::timeout(Duration::from_secs(8), async {
+    let step = Duration::from_secs(2);
+    timeout(Duration::from_secs(8), async {
         wait_port(socks_port).await;
         let mut first = socks_connect(socks_port, &addr).await;
         let failed_uplink = uplinks.recv().await.unwrap();
         let mut surviving = socks_connect(socks_port, &addr).await;
-        let _surviving_uplink = uplinks.recv().await.unwrap();
+        let _surviving_uplink = timeout(step, uplinks.recv())
+            .await
+            .expect("parallel tunnels must use independent uplinks")
+            .unwrap();
 
         failed_uplink.abort();
-        assert!(first.read_u8().await.is_err());
-        closures.recv().await.expect("failed uplink must close its target socket");
+        assert!(timeout(step, first.read_u8())
+            .await
+            .expect("failed uplink must close the local TCP tunnel")
+            .is_err());
+        timeout(step, closures.recv())
+            .await
+            .expect("failed uplink must close its target socket")
+            .unwrap();
 
         surviving.write_u8(2).await.unwrap();
         assert_eq!(surviving.read_u8().await.unwrap(), 2);
 
         let mut replacement = socks_connect(socks_port, &addr).await;
-        let _replacement_uplink = uplinks.recv().await.unwrap();
+        let _replacement_uplink = timeout(step, uplinks.recv())
+            .await
+            .expect("failed uplink must release its reservation for replacement")
+            .unwrap();
         replacement.write_u8(3).await.unwrap();
         assert_eq!(replacement.read_u8().await.unwrap(), 3);
     })

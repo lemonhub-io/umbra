@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use tokio::io::{copy_bidirectional, split, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{watch, Mutex, Notify};
 use tokio::time::{sleep_until, Instant};
@@ -76,9 +76,9 @@ async fn send_reply(stream: &mut TcpStream, rep: u8, bnd: SocketAddr) -> Result<
 
 async fn connect(stream: &mut TcpStream, connector: Connector, addr: Address) -> Result<()> {
     match connector.connect_tcp(&addr).await {
-        Ok(mut remote) => {
+        Ok(remote) => {
             send_reply(stream, REP_OK, bnd_v4()).await?;
-            let _ = copy_bidirectional(stream, &mut remote).await;
+            remote.relay(stream).await;
             Ok(())
         }
         Err(e) => {

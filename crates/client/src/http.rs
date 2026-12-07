@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use std::net::IpAddr;
 use std::time::Duration;
-use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use umbra_core::proto::Address;
@@ -56,7 +56,7 @@ pub async fn handle(stream: &mut TcpStream, connector: Connector) -> Result<()> 
     }
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(&raw[head_end..]);
-    let mut upstream = match connector.connect_tcp_with_data(&addr, &out).await {
+    let upstream = match connector.connect_tcp_with_data(&addr, &out).await {
         Ok(s) => s,
         Err(e) => {
             stream
@@ -65,7 +65,7 @@ pub async fn handle(stream: &mut TcpStream, connector: Connector) -> Result<()> 
             return Err(e.context("uplink connect failed"));
         }
     };
-    let _ = copy_bidirectional(stream, &mut upstream).await;
+    upstream.relay(stream).await;
     Ok(())
 }
 
@@ -131,11 +131,11 @@ async fn tunnel(
     leftover: &[u8],
 ) -> Result<()> {
     match connector.connect_tcp_with_data(&addr, leftover).await {
-        Ok(mut remote) => {
+        Ok(remote) => {
             stream
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;
-            let _ = copy_bidirectional(stream, &mut remote).await;
+            remote.relay(stream).await;
             Ok(())
         }
         Err(e) => {
