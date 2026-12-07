@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use rustls::pki_types::{CertificateDer, ServerName};
 use sha2::Digest;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
@@ -33,6 +33,7 @@ use record::{
 const GROUP_X25519: u16 = 0x001d;
 const GROUP_P256: u16 = 0x0017;
 const GROUP_P384: u16 = 0x0018;
+const MAX_TICKETS_PER_SERVER: usize = 8;
 
 /// (group, private key, public key bytes)
 type KeyShare = (u16, ring::agreement::EphemeralPrivateKey, Vec<u8>);
@@ -51,8 +52,29 @@ struct StoredPsk {
 
 #[derive(Default)]
 struct ResumptionCache {
-    // server name -> newest usable PSK
-    by_name: HashMap<String, StoredPsk>,
+    by_name: HashMap<String, VecDeque<StoredPsk>>,
+}
+
+impl ResumptionCache {
+    fn push(&mut self, name: &str, ticket: StoredPsk) {
+        let tickets = self.by_name.entry(name.to_owned()).or_default();
+        if tickets.len() == MAX_TICKETS_PER_SERVER {
+            tickets.pop_front();
+        }
+        tickets.push_back(ticket);
+    }
+
+    fn take(&mut self, name: &str) -> Option<(StoredPsk, u32)> {
+        let tickets = self.by_name.get_mut(name)?;
+        let selected = std::iter::from_fn(|| tickets.pop_back()).find_map(|ticket| {
+            let age = ticket.obtained.elapsed().as_millis() as u64;
+            (age < ticket.lifetime_ms).then_some((ticket, age as u32))
+        });
+        if tickets.is_empty() {
+            self.by_name.remove(name);
+        }
+        selected
+    }
 }
 
 /// Connector: builds Chrome-fingerprinted TLS sessions. Clone-cheap.
@@ -101,26 +123,11 @@ impl MiniConnector {
         let mut shares: Vec<KeyShare> = Vec::new();
         shares.push(gen_share(GROUP_X25519, &rng)?);
 
-        // Resumption?
-        let stored = self
-            .cfg
-            .resumption
-            .lock()
-            .unwrap()
-            .by_name
-            .get(&name)
-            .and_then(|s| {
-                let age = s.obtained.elapsed().as_millis() as u64;
-                if age < s.lifetime_ms {
-                    Some((s.psk.clone(), s.ticket.clone(), s.age_add, age as u32, s.cipher))
-                } else {
-                    None
-                }
-            });
-
+        // Claim the ticket under the lock so concurrent handshakes use distinct PSKs.
+        let stored = self.cfg.resumption.lock().unwrap().take(&name);
         let early = stored
             .as_ref()
-            .map(|(psk, _, _, _, cipher)| (keys::early_secret(*cipher, psk), *cipher));
+            .map(|(ticket, _)| (keys::early_secret(ticket.cipher, &ticket.psk), ticket.cipher));
 
         let mut params = hello::HelloParams {
             server_name: &name,
@@ -131,11 +138,11 @@ impl MiniConnector {
             psk: None,
             cookie: None,
         };
-        if let Some((_, ticket, age_add, age, cipher)) = &stored {
+        if let Some((ticket, age)) = stored {
             params.psk = Some(hello::PskOffer {
-                identity: ticket.clone(),
-                obfuscated_age: age.wrapping_add(*age_add),
-                binder_len: cipher.hash_len(),
+                identity: ticket.ticket,
+                obfuscated_age: age.wrapping_add(ticket.age_add),
+                binder_len: ticket.cipher.hash_len(),
             });
         }
         let mut built = hello::build(&params);
@@ -283,8 +290,18 @@ impl MiniConnector {
         let shared = agree(eph, group, &sh.server_key_share)?;
 
         // ---- handshake secrets ----
-        let early_secret = match &early {
-            Some((e, _)) => e.clone(),
+        let resumed = sh.selected_psk.is_some();
+        let early_secret = match sh.selected_psk {
+            Some(0) => {
+                let (secret, offered_cipher) =
+                    early.context("server selected a PSK without a client offer")?;
+                anyhow::ensure!(
+                    offered_cipher.hash_len() == cipher.hash_len(),
+                    "server selected a cipher with a different PSK hash",
+                );
+                secret
+            }
+            Some(index) => bail!("server selected unoffered PSK index {index}"),
             None => keys::early_secret(cipher, &vec![0u8; cipher.hash_len()]),
         };
         let th_sh = transcript_hash(&msgs);
@@ -353,8 +370,6 @@ impl MiniConnector {
                 }
             }
         }
-
-        let resumed = sh.selected_psk.is_some();
 
         // ---- verify CertificateVerify + Finished ----
         if !resumed {
@@ -517,8 +532,8 @@ impl<S> MiniTls<S> {
                 (hs::parse_new_session_ticket(body), &self.ticket_sink)
             {
                 if let Ok(psk) = keys::resumption_psk(self.cipher, &self.res_master, &t.nonce) {
-                    sink.cfg.resumption.lock().unwrap().by_name.insert(
-                        sink.name.clone(),
+                    sink.cfg.resumption.lock().unwrap().push(
+                        &sink.name,
                         StoredPsk {
                             psk,
                             ticket: t.ticket,
