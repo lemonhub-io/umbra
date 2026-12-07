@@ -154,6 +154,7 @@ async fn fixture_fp(fingerprint: Option<&str>) -> Fixture {
         insecure: None,
         fingerprint: fingerprint.map(String::from),
         first_flight: None,
+        multiplex: None,
         server_plain: None,
         udp_timeout_secs: Some(60),
     };
@@ -304,6 +305,7 @@ async fn test_http_forward_sends_before_status() {
         insecure: None,
         fingerprint: None,
         first_flight: Some(true),
+        multiplex: None,
         server_plain: None,
         udp_timeout_secs: None,
     }));
@@ -382,6 +384,7 @@ async fn test_probe_gets_cover() {
         insecure: None,
         fingerprint: None,
         first_flight: None,
+        multiplex: None,
         server_plain: None,
         udp_timeout_secs: None,
     };
@@ -429,6 +432,7 @@ async fn test_replay_gets_cover() {
         insecure: None,
         fingerprint: None,
         first_flight: None,
+        multiplex: None,
         server_plain: None,
         udp_timeout_secs: None,
     };
@@ -491,6 +495,7 @@ async fn test_wrong_password_gets_cover() {
         insecure: None,
         fingerprint: None,
         first_flight: None,
+        multiplex: None,
         server_plain: None,
         udp_timeout_secs: None,
     };
@@ -655,6 +660,7 @@ async fn test_plain_transport() {
         insecure: None,
         fingerprint: Some("chrome".into()),
         first_flight: None,
+        multiplex: None,
         server_plain: Some(true),
         udp_timeout_secs: Some(60),
     };

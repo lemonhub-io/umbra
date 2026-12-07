@@ -19,8 +19,12 @@ password = "same-passphrase-as-the-server-user"
                            # (GREASE, ALPS, ECH-grease, permuted extensions)
 # fingerprint = "rustls"   # compatibility path: generic rustls library hello
 
-# Requires a server that supports CONNECT_DATA.
+# Send buffered HTTP data with CONNECT. Defaults to false.
+# Upgrade the server to a build that supports CONNECT_DATA before enabling.
 # first_flight = true
+
+# Share one authenticated uplink across TCP tunnels. Requires an updated server.
+# multiplex = true
 
 # Set true when the server runs transport = "plain" behind a TLS
 # terminator (nginx stream proxy_pass etc.). The client's TLS session ends

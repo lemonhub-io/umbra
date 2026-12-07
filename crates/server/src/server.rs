@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
+use umbra_core::mux;
 use umbra_core::proto::{self, Address, HeaderVerdict, ReplayCache, Request, UdpPacket};
 use umbra_core::tls::exporter;
 
@@ -134,21 +135,77 @@ where
                 }
             };
             let uname = shared.user_names.get(user).map(String::as_str).unwrap_or("?");
+            let auth = StatusAuth {
+                key: &shared.keys[user],
+                exporter: &exporter,
+                nonce: &nonce,
+            };
             match request {
                 Request::Connect { addr, initial_data } => {
                     tracing::info!("user={uname} target={addr}");
-                    serve_connect(io, addr, initial_data, |status| {
-                        proto::connect_status_tag(&shared.keys[user], &exporter, &nonce, status)
-                    })
-                    .await
+                    let status_auth = initial_data.as_ref().map(|_| auth);
+                    serve_connect(io, addr, initial_data.unwrap_or_default(), status_auth).await
                 }
                 Request::UdpAssociate => {
                     tracing::info!("user={uname} UDP associate");
                     serve_udp(io, shared.udp_timeout).await
                 }
+                Request::Multiplex => {
+                    tracing::info!("user={uname} multiplexed uplink");
+                    write_status(&mut io, proto::STATUS_OK, Some(auth)).await?;
+                    serve_multiplexed(io, uname.to_owned()).await
+                }
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct StatusAuth<'a> {
+    key: &'a [u8; 32],
+    exporter: &'a [u8; proto::EXPORTER_LEN],
+    nonce: &'a [u8; proto::NONCE_LEN],
+}
+
+async fn write_status(
+    io: &mut (impl AsyncWrite + Unpin),
+    status: u8,
+    auth: Option<StatusAuth<'_>>,
+) -> Result<()> {
+    let mut response = [status; 1 + proto::TAG_LEN];
+    let len = if let Some(auth) = auth {
+        let tag = proto::connect_status_tag(auth.key, auth.exporter, auth.nonce, status);
+        response[1..].copy_from_slice(&tag);
+        response.len()
+    } else {
+        1
+    };
+    io.write_all(&response[..len]).await?;
+    io.flush().await?;
+    Ok(())
+}
+
+async fn serve_multiplexed<S>(io: S, user: String) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    mux::serve(io, move |mut stream| {
+        let user = user.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let addr = timeout(HANDSHAKE_TIMEOUT, Address::decode(&mut stream))
+                    .await
+                    .context("multiplexed destination timed out")??;
+                tracing::info!("user={user} target={addr}");
+                serve_connect(stream, addr, Vec::new(), None).await
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::debug!("multiplexed stream closed: {error:#}");
+            }
+        });
+    })
+    .await
 }
 
 /// Forward an unauthenticated (or malformed) connection to the cover origin.
@@ -172,8 +229,8 @@ where
 async fn serve_connect<S>(
     mut io: S,
     addr: Address,
-    initial_data: Option<Vec<u8>>,
-    status_tag: impl FnOnce(u8) -> [u8; proto::TAG_LEN],
+    initial_data: Vec<u8>,
+    status_auth: Option<StatusAuth<'_>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -184,21 +241,13 @@ where
     } else {
         proto::STATUS_UNREACHABLE
     };
-    let mut response = [status; 1 + proto::TAG_LEN];
-    let response_len = if initial_data.is_some() {
-        response[1..].copy_from_slice(&status_tag(status));
-        response.len()
-    } else {
-        1
-    };
-    io.write_all(&response[..response_len]).await?;
-    io.flush().await?;
+    write_status(&mut io, status, status_auth).await?;
     let Ok(mut target) = target else {
         return Ok(());
     };
     let _ = target.set_nodelay(true);
     let (rd, wr) = split(io);
-    let mut relay = join(Cursor::new(initial_data.unwrap_or_default()).chain(rd), wr);
+    let mut relay = join(Cursor::new(initial_data).chain(rd), wr);
     let _ = copy_bidirectional(&mut relay, &mut target).await;
     Ok(())
 }

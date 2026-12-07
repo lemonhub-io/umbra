@@ -3,13 +3,18 @@
 use anyhow::{bail, Context, Result};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use umbra_core::mux;
 use umbra_core::proto::{self, Address};
 use umbra_core::tcp;
 use umbra_core::tls::exporter;
@@ -40,10 +45,49 @@ struct Inner {
     server_name: ServerName<'static>,
     key: [u8; 32],
     first_flight: bool,
+    mux: Option<MuxState>,
     /// Server is a `transport = "plain"` backend behind a TLS terminator:
     /// no shared session exporter exists, so auth uses the zero exporter.
     server_plain: bool,
     udp_timeout: Duration,
+}
+
+struct MuxState {
+    link: Mutex<Option<mux::Client>>,
+    slots: Arc<Semaphore>,
+}
+
+struct MuxStream {
+    inner: mux::Stream,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 impl Connector {
@@ -71,6 +115,10 @@ impl Connector {
                 server_name,
                 key: proto::derive_key(&cfg.password),
                 first_flight: cfg.first_flight.unwrap_or(false),
+                mux: cfg.multiplex.unwrap_or(false).then(|| MuxState {
+                    link: Mutex::new(None),
+                    slots: Arc::new(Semaphore::new(mux::ACTIVE_STREAMS)),
+                }),
                 server_plain: cfg.server_plain.unwrap_or(false),
                 udp_timeout: cfg
                     .udp_timeout_secs
@@ -154,7 +202,7 @@ impl Connector {
         stream.flush().await?;
         let status = timeout(STATUS_TIMEOUT, async {
             let status = stream.read_u8().await.context("read status")?;
-            if first_flight_len > 0 {
+            if first_flight_len > 0 || cmd == proto::CMD_MULTIPLEX {
                 let mut tag = [0; proto::TAG_LEN];
                 stream.read_exact(&mut tag).await.context("read CONNECT status tag")?;
                 let expected = proto::connect_status_tag(&self.inner.key, &exporter, &nonce, status);
@@ -164,11 +212,7 @@ impl Connector {
         })
         .await
         .context("status read timed out")??;
-        match status {
-            proto::STATUS_OK => {}
-            proto::STATUS_UNREACHABLE => bail!("server: target unreachable"),
-            s => bail!("server: unexpected status {s:#x}"),
-        }
+        check_status(status)?;
         if first_flight_len < initial_data.len() {
             stream.write_all(&initial_data[first_flight_len..]).await?;
             stream.flush().await?;
@@ -183,7 +227,70 @@ impl Connector {
 
     /// Forward buffered data, using the CONNECT extension when configured.
     pub async fn connect_tcp_with_data(&self, addr: &Address, data: &[u8]) -> Result<DynStream> {
-        self.session(proto::CMD_CONNECT, addr, data).await
+        match &self.inner.mux {
+            Some(state) => self.multiplexed_tcp(state, addr, data).await,
+            None => self.session(proto::CMD_CONNECT, addr, data).await,
+        }
+    }
+
+    async fn open_substream(&self, state: &MuxState) -> Result<MuxStream> {
+        let slot = timeout(STATUS_TIMEOUT, state.slots.clone().acquire_owned())
+            .await
+            .context("multiplexed uplink is busy")??;
+
+        timeout(TCP_CONNECT_TIMEOUT + TLS_TIMEOUT + STATUS_TIMEOUT, async {
+            // Reopen a dead uplink only while no destination or payload has
+            // been sent on the logical stream.
+            for _ in 0..2 {
+                let link = {
+                    let mut current = state.link.lock().await;
+                    if let Some(link) = current.as_ref().filter(|link| !link.is_closed()) {
+                        link.clone()
+                    } else {
+                        let dummy = Address::V4([0; 4], 0);
+                        let io = self.session(proto::CMD_MULTIPLEX, &dummy, &[]).await?;
+                        let link = mux::Client::start(io);
+                        *current = Some(link.clone());
+                        link
+                    }
+                };
+                if let Some(stream) = link.open().await {
+                    return Ok(MuxStream { inner: stream, _slot: slot });
+                }
+            }
+            bail!("multiplexed uplink closed before opening a stream");
+        })
+        .await
+        .context("opening multiplexed stream timed out")?
+    }
+
+    async fn multiplexed_tcp(
+        &self,
+        state: &MuxState,
+        addr: &Address,
+        data: &[u8],
+    ) -> Result<DynStream> {
+        let mut stream = self.open_substream(state).await?;
+        let first_flight_len = if self.inner.first_flight {
+            data.len().min(proto::MAX_CONNECT_DATA)
+        } else {
+            0
+        };
+        let mut request = Vec::with_capacity(addr.encoded_len() + first_flight_len);
+        addr.encode(&mut request);
+        request.extend_from_slice(&data[..first_flight_len]);
+        timeout(STATUS_TIMEOUT, async {
+            stream.write_all(&request).await?;
+            stream.flush().await?;
+            check_status(stream.read_u8().await?)
+        })
+        .await
+        .context("multiplexed CONNECT timed out")??;
+        if first_flight_len < data.len() {
+            stream.write_all(&data[first_flight_len..]).await?;
+            stream.flush().await?;
+        }
+        Ok(Box::new(stream))
     }
 
     /// Open a UDP-associate channel (framed datagrams follow the status byte).
@@ -191,6 +298,14 @@ impl Connector {
         // Address field is unused for associations.
         self.session(proto::CMD_UDP_ASSOCIATE, &Address::V4([0, 0, 0, 0], 0), &[])
             .await
+    }
+}
+
+fn check_status(status: u8) -> Result<()> {
+    match status {
+        proto::STATUS_OK => Ok(()),
+        proto::STATUS_UNREACHABLE => bail!("server: target unreachable"),
+        s => bail!("server: unexpected status {s:#x}"),
     }
 }
 

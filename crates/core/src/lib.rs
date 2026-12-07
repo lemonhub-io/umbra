@@ -1,3 +1,4 @@
+pub mod mux;
 pub mod proto;
 pub mod tcp;
 pub mod tls;

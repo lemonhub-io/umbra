@@ -12,8 +12,10 @@ rustls.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+yamux.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

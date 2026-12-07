@@ -16,7 +16,8 @@
 //! replayed on a new connection — active probes always fail and get spliced to
 //! the cover site instead.
 //!
-//! A verified header is followed by a command byte and a target address:
+//! For CONNECT and UDP ASSOCIATE, a verified header is followed by a command
+//! byte and a target address:
 //!
 //! ```text
 //!  +---------+---------------------+
@@ -26,8 +27,12 @@
 //!
 //! cmd 0x01 = TCP CONNECT, 0x02 = UDP ASSOCIATE (framed datagrams follow).
 //! The server replies with a single status byte (0x00 ok, 0x01 unreachable),
-//! then the stream becomes a transparent pipe (TCP) or a sequence of framed
-//! datagrams `[atyp][addr][port][u16 len][payload]` (UDP).
+//! CONNECT_DATA (0x03) carries a u16 ciphertext length and a ChaCha20-Poly1305
+//! ciphertext containing the destination and buffered TCP data. Its status
+//! byte is followed by a 32-byte HMAC-SHA256 tag.
+//!
+//! After successful status, the stream becomes a transparent pipe (TCP) or
+//! a sequence of framed datagrams `[atyp][addr][port][u16 len][payload]` (UDP).
 
 use anyhow::{anyhow, bail, Context, Result};
 use hmac::{Hmac, Mac};
@@ -67,6 +72,7 @@ const NONCE_TTL: Duration = Duration::from_secs(600);
 pub const CMD_CONNECT: u8 = 0x01;
 pub const CMD_UDP_ASSOCIATE: u8 = 0x02;
 pub const CMD_CONNECT_DATA: u8 = 0x03;
+pub const CMD_MULTIPLEX: u8 = 0x04;
 pub const MAX_CONNECT_DATA: usize = 20 * 1024;
 const MAX_ENCODED_ADDRESS: usize = 1 + 1 + 255 + 2;
 const CONNECT_TAG_LEN: usize = 16;
@@ -418,6 +424,7 @@ pub fn build_connect_data(
 pub enum Request {
     Connect { addr: Address, initial_data: Option<Vec<u8>> },
     UdpAssociate,
+    Multiplex,
 }
 
 pub fn connect_status_tag(
@@ -449,6 +456,10 @@ pub async fn read_request_body<R: AsyncRead + Unpin>(
         CMD_UDP_ASSOCIATE => {
             Address::decode(r).await?;
             Ok(Request::UdpAssociate)
+        }
+        CMD_MULTIPLEX => {
+            Address::decode(r).await?;
+            Ok(Request::Multiplex)
         }
         CMD_CONNECT_DATA => {
             let len = r.read_u16().await? as usize;
