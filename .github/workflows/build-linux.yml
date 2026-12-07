@@ -22,6 +22,9 @@ jobs:
       - name: Verify TCP address fallback
         if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.modified, 'crates/core/src/tcp.rs')
         run: cargo test --release --locked -p umbra-core tcp::tests::dial_alternate_family_before_stalled_preferred_address -- --exact
+      - name: Verify multiplexed uplink failure isolation
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.modified, 'crates/core/src/mux.rs') || contains(github.event.head_commit.modified, 'crates/client/src/pool.rs')
+        run: cargo test --release --locked -p umbra itest::test_multiplex_uplink_failure_isolation -- --exact
       - uses: actions/upload-artifact@v7
         with:
           name: umbra-linux-x86_64

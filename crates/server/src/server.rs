@@ -191,7 +191,7 @@ where
 {
     mux::serve(io, move |mut stream| {
         let user = user.clone();
-        tokio::spawn(async move {
+        async move {
             let result = async {
                 let addr = timeout(HANDSHAKE_TIMEOUT, Address::decode(&mut stream))
                     .await
@@ -203,7 +203,7 @@ where
             if let Err(error) = result {
                 tracing::debug!("multiplexed stream closed: {error:#}");
             }
-        });
+        }
     })
     .await
 }

@@ -23,8 +23,9 @@ password = "same-passphrase-as-the-server-user"
 # Upgrade the server to a build that supports CONNECT_DATA before enabling.
 # first_flight = true
 
-# Share one authenticated uplink across TCP tunnels. Requires an updated server.
+# Share authenticated uplinks across TCP tunnels. Requires an updated server.
 # multiplex = true
+# multiplex_uplinks = 2  # default 1, allowed 1–4
 
 # Set true when the server runs transport = "plain" behind a TLS
 # terminator (nginx stream proxy_pass etc.). The client's TLS session ends

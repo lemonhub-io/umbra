@@ -1,8 +1,9 @@
 use anyhow::{bail, Result};
-use std::future::poll_fn;
+use std::future::{poll_fn, Future};
 use std::task::Poll;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, Mode};
 
@@ -39,6 +40,10 @@ impl Client {
 
     pub fn is_closed(&self) -> bool {
         self.requests.is_closed()
+    }
+
+    pub fn same_uplink(&self, other: &Self) -> bool {
+        self.requests.same_channel(&other.requests)
     }
 
     /// Returns None if the uplink died before assigning a substream.
@@ -97,13 +102,30 @@ async fn drive_client(
     }
 }
 
-pub async fn serve(
+pub async fn serve<F>(
     io: impl AsyncRead + AsyncWrite + Unpin,
-    mut accept: impl FnMut(Stream),
-) -> Result<()> {
+    mut handle: impl FnMut(Stream) -> F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let mut connection = Connection::new(io.compat(), config(), Mode::Server);
-    while let Some(stream) = poll_fn(|cx| connection.poll_next_inbound(cx)).await {
-        accept(stream?.compat());
+    let mut streams = JoinSet::new();
+    loop {
+        tokio::select! {
+            inbound = poll_fn(|cx| connection.poll_next_inbound(cx)) => {
+                match inbound {
+                    Some(stream) => {
+                        streams.spawn(handle(stream?.compat()));
+                    }
+                    None => return Ok(()),
+                }
+            }
+            Some(result) = streams.join_next(), if !streams.is_empty() => {
+                if let Err(error) = result {
+                    tracing::debug!("multiplexed stream task failed: {error}");
+                }
+            }
+        }
     }
-    Ok(())
 }

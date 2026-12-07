@@ -8,7 +8,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use umbra_core::proto::Address;
 
-use crate::client::Connector;
+use crate::connector::Connector;
 
 const HEADER_LIMIT: usize = 16 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);

@@ -9,7 +9,7 @@ use tokio::sync::{watch, Mutex, Notify};
 use tokio::time::{sleep_until, Instant};
 use umbra_core::proto::{self, Address};
 
-use crate::client::Connector;
+use crate::connector::Connector;
 
 const CMD_CONNECT: u8 = 0x01;
 const CMD_UDP_ASSOCIATE: u8 = 0x03;

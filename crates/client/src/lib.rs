@@ -1,6 +1,8 @@
 mod client;
 mod config;
+mod connector;
 mod http;
+mod pool;
 mod socks;
 
 pub mod mtls;

@@ -24,6 +24,8 @@ pub struct ClientConfig {
     pub first_flight: Option<bool>,
     /// Share an authenticated uplink across TCP tunnels.
     pub multiplex: Option<bool>,
+    /// Limit on authenticated uplinks when multiplexing is enabled.
+    pub multiplex_uplinks: Option<usize>,
     /// Set when the server runs `transport = "plain"` behind a TLS
     /// terminator. The client's TLS session ends at the terminator, so no
     /// shared TLS exporter exists — auth binds to a zero exporter and

@@ -190,10 +190,16 @@ the connection result before relaying application data.
 ### Multiplex TCP tunnels
 
 Update both executables, then set `multiplex = true` in `client.toml` and
-restart the client. Up to 256 active TCP tunnels share one authenticated TLS
-uplink, with separate flow control for each tunnel. A lost uplink ends its
-active tunnels and the next request establishes a fresh uplink. Loss on the
-shared TCP connection can delay several tunnels at once.
+restart the client. The default is one authenticated TLS uplink. Set
+`multiplex_uplinks = 2` to spread concurrent TCP tunnels across two uplinks.
+The pool opens uplinks on demand, favoring the least busy one, with up to
+256 active tunnels in total. The supported uplink count is 1–4.
+
+Each uplink has independent flow control and task lifetime. A disconnected
+uplink closes its own TCP tunnels and releases their target sockets. Other
+uplinks continue serving their tunnels. A later request can establish a
+replacement uplink. Retries are limited to opening substreams before the
+client sends their target addresses or payloads.
 
 ## Design notes
 

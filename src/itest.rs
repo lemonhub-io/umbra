@@ -155,6 +155,7 @@ async fn fixture_fp(fingerprint: Option<&str>) -> Fixture {
         fingerprint: fingerprint.map(String::from),
         first_flight: None,
         multiplex: None,
+        multiplex_uplinks: None,
         server_plain: None,
         udp_timeout_secs: Some(60),
     };
@@ -306,6 +307,7 @@ async fn test_http_forward_sends_before_status() {
         fingerprint: None,
         first_flight: Some(true),
         multiplex: None,
+        multiplex_uplinks: None,
         server_plain: None,
         udp_timeout_secs: None,
     }));
@@ -368,6 +370,76 @@ async fn test_http_forward_sends_before_status() {
     proxy.abort();
 }
 
+#[tokio::test]
+async fn test_multiplex_uplink_failure_isolation() {
+    tls::install_provider();
+    let f = fixture().await;
+    let backend_port = f.server_port;
+    let socks_port = free_port().await;
+    let uplink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uplink_addr = uplink_listener.local_addr().unwrap();
+    let (accepted, mut uplinks) = tokio::sync::mpsc::channel(3);
+    tokio::spawn(async move {
+        while let Ok((mut downstream, _)) = uplink_listener.accept().await {
+            let mut upstream = TcpStream::connect(("127.0.0.1", backend_port)).await.unwrap();
+            let relay = tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+            });
+            accepted.send(relay.abort_handle()).await.unwrap();
+        }
+    });
+    tokio::spawn(client::run(ClientConfig {
+        listen: format!("127.0.0.1:{socks_port}"),
+        server: uplink_addr.to_string(),
+        password: PASSWORD.into(),
+        sni: Some("localhost".into()),
+        pinned_cert_sha256: Some(f.cert_pin_hex),
+        insecure: None,
+        fingerprint: None,
+        first_flight: None,
+        multiplex: Some(true),
+        multiplex_uplinks: Some(2),
+        server_plain: None,
+        udp_timeout_secs: None,
+    }));
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = v4_addr([127, 0, 0, 1], origin.local_addr().unwrap().port());
+    let (origin_closed, mut closures) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = origin.accept().await {
+            let origin_closed = origin_closed.clone();
+            tokio::spawn(async move {
+                let (mut read, mut write) = stream.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+                let _ = origin_closed.send(());
+            });
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        wait_port(socks_port).await;
+        let mut first = socks_connect(socks_port, &addr).await;
+        let failed_uplink = uplinks.recv().await.unwrap();
+        let mut surviving = socks_connect(socks_port, &addr).await;
+        let _surviving_uplink = uplinks.recv().await.unwrap();
+
+        failed_uplink.abort();
+        assert!(first.read_u8().await.is_err());
+        closures.recv().await.expect("failed uplink must close its target socket");
+
+        surviving.write_u8(2).await.unwrap();
+        assert_eq!(surviving.read_u8().await.unwrap(), 2);
+
+        let mut replacement = socks_connect(socks_port, &addr).await;
+        let _replacement_uplink = uplinks.recv().await.unwrap();
+        replacement.write_u8(3).await.unwrap();
+        assert_eq!(replacement.read_u8().await.unwrap(), 3);
+    })
+    .await
+    .expect("uplink failure must preserve the other stream and allow a new one");
+}
+
 /// A raw TLS client (no Umbra auth) must receive the cover site's response —
 /// this is the core anti-probing guarantee.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -385,6 +457,7 @@ async fn test_probe_gets_cover() {
         fingerprint: None,
         first_flight: None,
         multiplex: None,
+        multiplex_uplinks: None,
         server_plain: None,
         udp_timeout_secs: None,
     };
@@ -433,6 +506,7 @@ async fn test_replay_gets_cover() {
         fingerprint: None,
         first_flight: None,
         multiplex: None,
+        multiplex_uplinks: None,
         server_plain: None,
         udp_timeout_secs: None,
     };
@@ -496,6 +570,7 @@ async fn test_wrong_password_gets_cover() {
         fingerprint: None,
         first_flight: None,
         multiplex: None,
+        multiplex_uplinks: None,
         server_plain: None,
         udp_timeout_secs: None,
     };
@@ -661,6 +736,7 @@ async fn test_plain_transport() {
         fingerprint: Some("chrome".into()),
         first_flight: None,
         multiplex: None,
+        multiplex_uplinks: None,
         server_plain: Some(true),
         udp_timeout_secs: Some(60),
     };
