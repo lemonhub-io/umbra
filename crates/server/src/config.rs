@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::Path;
+use umbra_core::tls::VersionPolicy;
 
 #[derive(Debug, Deserialize)]
 pub struct ServerConfig {
@@ -10,6 +11,8 @@ pub struct ServerConfig {
     /// "plain": run behind a real TLS terminator (nginx stream proxy_pass);
     /// gives the deployment the terminator's genuine TLS fingerprint.
     pub transport: Option<String>,
+    /// TLS version policy when Umbra terminates TLS.
+    pub tls_version: Option<VersionPolicy>,
     /// PEM certificate chain file (required in tls mode).
     pub cert: Option<String>,
     /// PEM private key file (required in tls mode).

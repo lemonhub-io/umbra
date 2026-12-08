@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
+use umbra_core::tls::VersionPolicy;
 
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let f = File::open(path).with_context(|| format!("open cert {}", path.display()))?;
@@ -26,13 +27,22 @@ fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
 /// Server-side TLS: real certificate, ALPN http/1.1 (the cover site speaks
 /// plain HTTP behind us), session tickets enabled for fast reconnects.
 pub fn server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig>> {
+    server_config_with_versions(cert_path, key_path, VersionPolicy::Auto)
+}
+
+pub(crate) fn server_config_with_versions(
+    cert_path: &Path,
+    key_path: &Path,
+    versions: VersionPolicy,
+) -> Result<Arc<ServerConfig>> {
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
-    let mut cfg = ServerConfig::builder()
+    let mut cfg = ServerConfig::builder_with_protocol_versions(versions.supported())
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("invalid cert/key pair")?;
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.require_ems = true;
     Ok(Arc::new(cfg))
 }
 

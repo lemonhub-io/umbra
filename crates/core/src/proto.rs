@@ -1,6 +1,6 @@
 //! Umbra wire protocol.
 //!
-//! All Umbra traffic lives inside a genuine TLS 1.3 session. The first thing a
+//! Umbra traffic travels in a TLS 1.3 or TLS 1.2 session. The first thing a
 //! client sends after the handshake is a fixed-size authentication header:
 //!
 //! ```text

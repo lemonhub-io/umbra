@@ -1,13 +1,15 @@
 # Umbra server configuration.
 #
 # Deploy behind a real domain, e.g. cdn.example.com, with a publicly valid
-# certificate (Let's Encrypt etc.). Everything that isn't a valid Umbra
-# session is forwarded byte-for-byte to `fallback`, so the machine is
-# indistinguishable from a normal web server to probes and scanners.
+# certificate (Let's Encrypt etc.). After TLS termination, Umbra forwards
+# rejected authentication headers and the remaining stream to `fallback`.
 
 listen   = "0.0.0.0:443"
 cert     = "/etc/umbra/fullchain.pem"
 key      = "/etc/umbra/privkey.pem"
+
+# TLS versions in TLS transport: "auto" (default), "1.2", or "1.3".
+# tls_version = "auto"
 
 # transport = "tls"    # default: Umbra terminates TLS itself (uses cert/key)
 # transport = "plain"  # run behind a real TLS terminator — nginx:
@@ -20,17 +22,15 @@ key      = "/etc/umbra/privkey.pem"
 #                      # point the terminator's proxy_pass at it.
 #                      # Client side must set `server_plain = true`.
 
-# Plaintext HTTP origin that receives all non-Umbra traffic. Run nginx/caddy
-# serving a real site on this address — the more ordinary it looks, the
-# better the cover.
+# Plaintext HTTP origin for streams with rejected authentication headers.
 fallback = "127.0.0.1:8080"
 
-# Per-endpoint UDP session lifetime (seconds, default 300).
+# Per-destination UDP idle timeout (seconds, default 300).
 # udp_timeout_secs = 300
 
 [[users]]
 name     = "alice"
-password = "generate-one-with-umbra-genkey"
+password = "generate-one-with-umbra-server-genkey"
 
 [[users]]
 name     = "bob"

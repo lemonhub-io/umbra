@@ -26,7 +26,9 @@ jobs:
           BUILD_BASE: ${{ github.event.before }}
         run: |
           if ! git cat-file -e "${BUILD_BASE}^{commit}" 2>/dev/null ||
-             ! git diff --quiet "$BUILD_BASE" HEAD -- .github/workflows/build-linux.yml crates/core/src/mux.rs crates/client/src/pool.rs crates/client/src/connector.rs; then
+             ! git diff --quiet "$BUILD_BASE" HEAD -- .github/workflows/build-linux.yml crates/core/src/tls.rs crates/client/src/mtls crates/client/src/tls.rs crates/server/src/tls.rs; then
+            cargo test --release --locked -p umbra itest::test_tls_version_transition_reuses_uplink -- --exact
+          elif ! git diff --quiet "$BUILD_BASE" HEAD -- crates/core/src/mux.rs crates/client/src/pool.rs crates/client/src/connector.rs; then
             cargo test --release --locked -p umbra itest::test_multiplex_uplink_failure_isolation -- --exact
           elif ! git diff --quiet "$BUILD_BASE" HEAD -- crates/core/src/tcp.rs; then
             cargo test --release --locked -p umbra-core tcp::tests::dial_alternate_family_before_stalled_preferred_address -- --exact

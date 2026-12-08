@@ -16,6 +16,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use umbra_core::mux;
 use umbra_core::proto::{self, Address, HeaderVerdict, ReplayCache, Request, UdpPacket};
+use umbra_core::tcp;
 use umbra_core::tls::exporter;
 
 use crate::config::ServerConfig;
@@ -80,9 +81,10 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
             });
         },
         _ => {
-            let acceptor = TlsAcceptor::from(tls::server_config(
+            let acceptor = TlsAcceptor::from(tls::server_config_with_versions(
                 Path::new(cfg.cert.as_deref().context("cert required")?),
                 Path::new(cfg.key.as_deref().context("key required")?),
+                cfg.tls_version.unwrap_or_default(),
             )?);
             loop {
                 let (stream, peer) = match listener.accept().await {
@@ -248,7 +250,7 @@ where
     let _ = target.set_nodelay(true);
     let (rd, wr) = split(io);
     let mut relay = join(Cursor::new(initial_data).chain(rd), wr);
-    let _ = copy_bidirectional(&mut relay, &mut target).await;
+    let _ = tcp::relay(&mut relay, &mut target).await;
     Ok(())
 }
 

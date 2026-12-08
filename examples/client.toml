@@ -1,7 +1,7 @@
 # Umbra client configuration.
 #
 # Exposes a mixed SOCKS5 / HTTP-CONNECT listener locally; every request is
-# tunnelled over a TLS 1.3 session to the server.
+# tunnelled over TLS to the server.
 
 listen   = "127.0.0.1:1080"
 server   = "cdn.example.com:443"
@@ -14,10 +14,13 @@ password = "same-passphrase-as-the-server-user"
 # `umbra-server gencert` prints this value for self-signed deployments.
 # pinned_cert_sha256 = "0123abcd..."
 
+# TLS versions: "auto" (default, prefers 1.3), "1.2", or "1.3".
+# tls_version = "auto"
+
 # ClientHello fingerprint.
 # fingerprint = "chrome"   # default: byte-mimicked Chrome TLS 1.3 hello
                            # (GREASE, ALPS, ECH-grease, permuted extensions)
-# fingerprint = "rustls"   # compatibility path: generic rustls library hello
+# fingerprint = "rustls"   # TLS 1.2 also uses the Rustls ClientHello
 
 # Send buffered HTTP data with CONNECT. Defaults to false.
 # Upgrade the server to a build that supports CONNECT_DATA before enabling.

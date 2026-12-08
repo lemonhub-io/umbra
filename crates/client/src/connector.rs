@@ -3,20 +3,22 @@
 use anyhow::{bail, Context, Result};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
+use rustls::ProtocolVersion;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use umbra_core::mux;
 use umbra_core::proto::{self, Address};
 use umbra_core::tcp;
-use umbra_core::tls::exporter;
+use umbra_core::tls::{exporter, VersionPolicy};
 
 use crate::config::ClientConfig;
-use crate::mtls::MiniConnector;
+use crate::mtls::{MiniConnector, NeedsTls12};
 use crate::pool::Pool;
 use crate::tls;
 
@@ -41,10 +43,10 @@ impl Tunnel {
         if let Some(uplink) = uplink {
             tokio::select! {
                 () = uplink.closed() => {}
-                _ = copy_bidirectional(downstream, &mut stream) => {}
+                _ = tcp::relay(downstream, &mut stream) => {}
             }
         } else {
-            let _ = copy_bidirectional(downstream, &mut stream).await;
+            let _ = tcp::relay(downstream, &mut stream).await;
         }
     }
 }
@@ -68,8 +70,16 @@ struct Inner {
 }
 
 enum TlsClient {
-    Mini(MiniConnector),
+    Mini {
+        connector: MiniConnector,
+        fallback: Option<StandardFallback>,
+    },
     Rustls(TlsConnector),
+}
+
+struct StandardFallback {
+    connector: TlsConnector,
+    used_tls12: AtomicBool,
 }
 
 impl Connector {
@@ -78,10 +88,27 @@ impl Connector {
             .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?
             .to_owned();
         let fingerprint = cfg.fingerprint.as_deref().unwrap_or("chrome");
-        let tls = match fingerprint {
-            "chrome" => TlsClient::Mini(MiniConnector::new(tls::client_verify(cfg)?)),
-            "rustls" => TlsClient::Rustls(TlsConnector::from(tls::client_config(cfg)?)),
-            other => bail!("unknown fingerprint {other:?} (chrome|rustls)"),
+        let versions = cfg.tls_version.unwrap_or_default();
+        let tls = match (fingerprint, versions) {
+            ("rustls", _) | ("chrome", VersionPolicy::Tls12) => {
+                TlsClient::Rustls(TlsConnector::from(tls::client_config(cfg)?))
+            }
+            ("chrome", _) => {
+                let auto = versions == VersionPolicy::Auto;
+                let fallback = if auto {
+                    Some(StandardFallback {
+                        connector: TlsConnector::from(tls::client_config(cfg)?),
+                        used_tls12: AtomicBool::new(false),
+                    })
+                } else {
+                    None
+                };
+                TlsClient::Mini {
+                    connector: MiniConnector::with_tls12_offer(tls::client_verify(cfg)?, auto),
+                    fallback,
+                }
+            }
+            (other, _) => bail!("unknown fingerprint {other:?} (chrome|rustls)"),
         };
         let pool = cfg
             .multiplex
@@ -109,36 +136,66 @@ impl Connector {
         self.inner.udp_timeout
     }
 
-    /// Establish an authenticated Umbra session. Sends the auth header
-    /// immediately after the (usually resumed, 1-RTT) handshake.
-    async fn session(&self, cmd: u8, addr: &Address, initial_data: &[u8]) -> Result<DynStream> {
+    async fn dial(&self) -> Result<TcpStream> {
         let tcp = tcp::connect(self.inner.server.as_str(), TCP_CONNECT_TIMEOUT)
             .await
             .with_context(|| format!("connect to {}", self.inner.server))?;
         let _ = tcp.set_nodelay(true);
+        Ok(tcp)
+    }
 
-        let (mut stream, exporter) = match &self.inner.tls {
-            TlsClient::Mini(mini) => {
-                let stream = timeout(TLS_TIMEOUT, mini.connect(tcp, &self.inner.server_name))
-                    .await
-                    .context("tls handshake timed out")?
-                    .context("tls handshake")?;
-                tracing::debug!("uplink established (resumed={})", stream.resumed());
-                let exporter = exporter(&stream)?;
-                (Box::new(stream) as DynStream, exporter)
+    async fn tls_uplink(&self) -> Result<(DynStream, [u8; proto::EXPORTER_LEN])> {
+        let (standard, remember) = match &self.inner.tls {
+            TlsClient::Mini { connector, fallback } => {
+                let use_standard = fallback
+                    .as_ref()
+                    .is_some_and(|fallback| fallback.used_tls12.load(Ordering::Relaxed));
+                if !use_standard {
+                    let tcp = self.dial().await?;
+                    let attempt = timeout(TLS_TIMEOUT, connector.connect(tcp, &self.inner.server_name))
+                        .await
+                        .context("tls handshake timed out")?;
+                    match attempt {
+                        Ok(stream) => {
+                            tracing::debug!("TLS 1.3 uplink established (resumed={})", stream.resumed());
+                            let material = exporter(&stream)?;
+                            return Ok((Box::new(stream), material));
+                        }
+                        Err(error) if fallback.is_some() && error.is::<NeedsTls12>() => {}
+                        Err(error) => return Err(error).context("tls handshake"),
+                    }
+                }
+                let fallback = fallback.as_ref().context("standard TLS fallback unavailable")?;
+                (&fallback.connector, Some(&fallback.used_tls12))
             }
-            TlsClient::Rustls(tls) => {
-                let stream = timeout(
-                    TLS_TIMEOUT,
-                    tls.connect(self.inner.server_name.clone(), tcp),
-                )
-                .await
-                .context("tls handshake timed out")?
-                .context("tls handshake")?;
-                let exporter = exporter(stream.get_ref().1)?;
-                (Box::new(stream) as DynStream, exporter)
-            }
+            TlsClient::Rustls(connector) => (connector, None),
         };
+
+        let tcp = self.dial().await?;
+        let stream = timeout(
+            TLS_TIMEOUT,
+            standard.connect(self.inner.server_name.clone(), tcp),
+        )
+        .await
+        .context("tls handshake timed out")?
+        .context("tls handshake")?;
+        let conn = stream.get_ref().1;
+        let material = exporter(conn)?;
+        if let Some(used_tls12) = remember {
+            // A negotiation hint is untrusted. Cache the result only after
+            // the standard handshake completes with the configured verifier.
+            used_tls12.store(
+                conn.protocol_version() == Some(ProtocolVersion::TLSv1_2),
+                Ordering::Relaxed,
+            );
+        }
+        tracing::debug!(version = ?conn.protocol_version(), "standard TLS uplink established");
+        Ok((Box::new(stream), material))
+    }
+
+    /// Authenticate an Umbra session after the TLS handshake completes.
+    async fn session(&self, cmd: u8, addr: &Address, initial_data: &[u8]) -> Result<DynStream> {
+        let (mut stream, exporter) = self.tls_uplink().await?;
 
         // Behind a TLS terminator the server's auth uses the zero exporter.
         let exporter = if self.inner.server_plain {

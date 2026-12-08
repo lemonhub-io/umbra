@@ -146,14 +146,14 @@ impl ServerCertVerifier for InsecureVerifier {
 }
 
 /// Client-side TLS. Modes: pinned leaf hash, standard WebPKI (default),
-/// or insecure (testing only). Session resumption is on so reconnects are 1-RTT.
+/// or insecure (testing only). Session resumption is enabled for both versions.
 pub fn client_config(cfg: &crate::config::ClientConfig) -> Result<Arc<ClientConfig>> {
     let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
 
     let builder = ClientConfig::builder_with_provider(
         rustls::crypto::ring::default_provider().into(),
     )
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(cfg.tls_version.unwrap_or_default().supported())
         .context("build tls client config")?;
 
     let mut cfg = if cfg.insecure.unwrap_or(false) {
@@ -177,6 +177,8 @@ pub fn client_config(cfg: &crate::config::ClientConfig) -> Result<Arc<ClientConf
     };
 
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // Umbra authenticates with TLS exporter material (RFC 7627, §5.4).
+    cfg.require_ems = true;
     cfg.resumption = Resumption::in_memory_sessions(256);
     Ok(Arc::new(cfg))
 }

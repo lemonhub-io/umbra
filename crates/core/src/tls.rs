@@ -1,4 +1,27 @@
 use anyhow::{anyhow, Result};
+use rustls::{version, SupportedProtocolVersion};
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+pub enum VersionPolicy {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "1.2")]
+    Tls12,
+    #[serde(rename = "1.3")]
+    Tls13,
+}
+
+impl VersionPolicy {
+    pub fn supported(self) -> &'static [&'static SupportedProtocolVersion] {
+        match self {
+            Self::Auto => &[&version::TLS13, &version::TLS12],
+            Self::Tls12 => &[&version::TLS12],
+            Self::Tls13 => &[&version::TLS13],
+        }
+    }
+}
 
 /// Install the ring crypto provider (idempotent).
 pub fn install_provider() {

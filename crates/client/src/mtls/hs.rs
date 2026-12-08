@@ -67,6 +67,7 @@ pub fn parse_extensions(mut buf: &[u8]) -> Result<Vec<Ext<'_>>> {
 
 pub struct ServerHello {
     pub is_hrr: bool,
+    pub version: u16,
     pub cipher: u16,
     pub key_share_group: Option<u16>,
     pub server_key_share: Vec<u8>,
@@ -87,6 +88,7 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
         bail!("short server_hello");
     }
     let random: &[u8] = &body[2..34];
+    let legacy_version = u16::from_be_bytes([body[0], body[1]]);
     let is_hrr = random == HRR_MAGIC;
     let sid_len = body[34] as usize;
     let mut cur = &body[35..];
@@ -97,15 +99,18 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
     let cipher = u16::from_be_bytes([cur[0], cur[1]]);
     let _comp = cur[2];
     cur = &cur[3..];
-    let ext_len = u16::from_be_bytes([cur[0], cur[1]]) as usize;
-    cur = &cur[2..];
-    if cur.len() < ext_len {
-        bail!("short exts");
-    }
-    let exts = parse_extensions(&cur[..ext_len])?;
+    let exts = if cur.is_empty() {
+        Vec::new()
+    } else {
+        anyhow::ensure!(cur.len() >= 2, "missing extensions length");
+        let ext_len = u16::from_be_bytes([cur[0], cur[1]]) as usize;
+        anyhow::ensure!(cur.len() == 2 + ext_len, "invalid extensions length");
+        parse_extensions(&cur[2..])?
+    };
 
     let mut sh = ServerHello {
         is_hrr,
+        version: legacy_version,
         cipher,
         key_share_group: None,
         server_key_share: Vec::new(),
@@ -116,7 +121,8 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
     for e in exts {
         match e.ty {
             0x002b => {
-                // supported_versions — ignore contents (always 1.3 for us)
+                anyhow::ensure!(e.data.len() == 2, "invalid negotiated TLS version");
+                sh.version = u16::from_be_bytes([e.data[0], e.data[1]]);
             }
             0x0033 => {
                 // key_share

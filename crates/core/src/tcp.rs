@@ -3,12 +3,23 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::io::{copy_bidirectional_with_sizes, AsyncRead, AsyncWrite};
 use tokio::net::{lookup_host, TcpStream, ToSocketAddrs};
 use tokio::task::JoinSet;
 use tokio::time::{sleep_until, timeout, Instant};
 
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(20);
+const RELAY_BUFFER: usize = 16 * 1024;
+
+/// Forward in chunks large enough to fill one TLS plaintext record.
+pub async fn relay<A, B>(a: &mut A, b: &mut B) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    copy_bidirectional_with_sizes(a, b, RELAY_BUFFER, RELAY_BUFFER).await
+}
 
 /// Resolve and connect within a single budget. Alternate address families
 /// while preserving the resolver's preference and each family's order.

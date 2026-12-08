@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::Path;
+use umbra_core::tls::VersionPolicy;
 
 #[derive(Debug, Deserialize)]
 pub struct ClientConfig {
@@ -20,6 +21,8 @@ pub struct ClientConfig {
     /// ClientHello fingerprint: "chrome" (default, byte-mimicked handshake)
     /// or "rustls" (generic library fingerprint).
     pub fingerprint: Option<String>,
+    /// TLS version policy for the Umbra uplink.
+    pub tls_version: Option<VersionPolicy>,
     /// Send buffered HTTP bytes with CONNECT when the server supports it.
     pub first_flight: Option<bool>,
     /// Share an authenticated uplink across TCP tunnels.

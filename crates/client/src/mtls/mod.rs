@@ -11,17 +11,17 @@ mod keys;
 mod record;
 
 use anyhow::{bail, Context, Result};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rustls::pki_types::{CertificateDer, ServerName};
 use sha2::Digest;
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio_util::io::poll_read_buf;
 
 pub use certvfy::Verify;
 use keys::Cipher;
@@ -34,6 +34,19 @@ const GROUP_X25519: u16 = 0x001d;
 const GROUP_P256: u16 = 0x0017;
 const GROUP_P384: u16 = 0x0018;
 const MAX_TICKETS_PER_SERVER: usize = 8;
+const TLS12: u16 = 0x0303;
+const TLS13: u16 = 0x0304;
+
+#[derive(Debug)]
+pub(crate) struct NeedsTls12;
+
+impl std::fmt::Display for NeedsTls12 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TLS 1.3 unavailable; reconnect with the standard TLS stack")
+    }
+}
+
+impl std::error::Error for NeedsTls12 {}
 
 /// (group, private key, public key bytes)
 type KeyShare = (u16, ring::agreement::EphemeralPrivateKey, Vec<u8>);
@@ -87,15 +100,21 @@ struct Cfg {
     verify: Verify,
     /// ALPN protocols to offer (mimic order: h2, http/1.1).
     alpn: Vec<Vec<u8>>,
+    offer_tls12: bool,
     resumption: Mutex<ResumptionCache>,
 }
 
 impl MiniConnector {
     pub fn new(verify: Verify) -> Self {
+        Self::with_tls12_offer(verify, true)
+    }
+
+    pub(crate) fn with_tls12_offer(verify: Verify, offer_tls12: bool) -> Self {
         MiniConnector {
             cfg: Arc::new(Cfg {
                 verify,
                 alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                offer_tls12,
                 resumption: Mutex::new(ResumptionCache::default()),
             }),
         }
@@ -135,6 +154,7 @@ impl MiniConnector {
             session_id,
             shares: shares.iter().map(|(g, _, p)| (*g, p.clone())).collect(),
             alpn: self.cfg.alpn.clone(),
+            offer_tls12: self.cfg.offer_tls12,
             psk: None,
             cookie: None,
         };
@@ -186,6 +206,11 @@ impl MiniConnector {
             match ty {
                 CT_CHANGE_CIPHER_SPEC => continue,
                 CT_ALERT => {
+                    // A pre-ServerHello protocol_version alert is only a
+                    // hint to retry with normal version negotiation.
+                    if self.cfg.offer_tls12 && matches!(rec.get(HEADER_LEN..), Some([2, 70])) {
+                        return Err(NeedsTls12.into());
+                    }
                     bail!("{}", alert_err(&rec))
                 }
                 CT_HANDSHAKE => hsbuf.extend_from_slice(&rec[5..]),
@@ -206,6 +231,10 @@ impl MiniConnector {
         }
 
         let mut sh = hs::parse_server_hello(&sh_body.unwrap())?;
+        if sh.version == TLS12 && !sh.is_hrr && self.cfg.offer_tls12 {
+            return Err(NeedsTls12.into());
+        }
+        anyhow::ensure!(sh.version == TLS13, "server selected a version other than TLS 1.3");
 
         // ---- HelloRetryRequest ----
         if sh.is_hrr {
@@ -252,6 +281,7 @@ impl MiniConnector {
                 }
             }
             sh = hs::parse_server_hello(&sh2.unwrap())?;
+            anyhow::ensure!(sh.version == TLS13 && !sh.is_hrr, "invalid ServerHello after retry");
         }
 
         let cipher = Cipher::from_suite(sh.cipher)
@@ -614,13 +644,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MiniTls<S> {
                 }
             }
 
-            let mut tmp = [MaybeUninit::uninit(); MAX_PLAINTEXT];
-            let mut incoming = ReadBuf::uninit(&mut tmp);
-            std::task::ready!(Pin::new(&mut this.io).poll_read(cx, &mut incoming))?;
-            if incoming.filled().is_empty() {
+            let room = HEADER_LEN + MAX_CIPHERTEXT - this.raw_in.len();
+            this.raw_in.reserve(room);
+            let mut incoming = (&mut this.raw_in).limit(room);
+            if std::task::ready!(poll_read_buf(Pin::new(&mut this.io), cx, &mut incoming))? == 0 {
                 this.inbound_closed = true;
-            } else {
-                this.raw_in.extend_from_slice(incoming.filled());
             }
         }
     }

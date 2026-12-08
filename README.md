@@ -3,7 +3,7 @@
 A TLS proxy protocol with session-bound authentication and separate Rust
 client and server executables.
 
-Umbra tunnels TCP and UDP traffic over TLS. The default client uses TLS 1.3.
+Umbra tunnels TCP and UDP traffic over TLS 1.3 or TLS 1.2, preferring 1.3.
 After TLS termination, the server forwards streams with rejected authentication
 headers to a configured HTTP origin, including bytes consumed while reading
 the header.
@@ -15,8 +15,8 @@ the header.
 | Active-probe resistance | none (any bytes get a response) | fallback to cover site | N/A (QUIC) | **HTTP fallback for rejected authentication headers** |
 | Replayable credentials | yes | yes — a captured `SHA224(password)` confirms a proxy forever | yes | **session binding in direct TLS mode, with nonce and timestamp checks** |
 | UDP relay | yes | partial/absent | yes (native) | **yes — connected UDP sockets per destination** |
-| Transport | own TCP/UDP | TLS/TCP | QUIC/UDP | TLS 1.3/TCP (works where UDP is throttled/blocked) |
-| Reconnect latency | 0-RTT cipher | 2-RTT TLS | 0/1-RTT QUIC | **1-RTT TLS 1.3 handshake after TCP setup** |
+| Transport | own TCP/UDP | TLS/TCP | QUIC/UDP | TLS 1.3 or 1.2 over TCP |
+| Reconnect latency | 0-RTT cipher | 2-RTT TLS | 0/1-RTT QUIC | **1-RTT TLS 1.3 handshake after TCP setup, or reuse an authenticated uplink** |
 | Deployment | simple | needs real cert | simple | **one binary and one TOML file per host, cert-pinning bootstrap** |
 
 ### The replay problem
@@ -134,6 +134,7 @@ listen   = "0.0.0.0:443"
 cert     = "cert.pem"
 key      = "key.pem"
 fallback = "127.0.0.1:8080"        # nginx serving a real site
+# tls_version = "auto"
 
 [[users]]
 name     = "alice"
@@ -161,6 +162,7 @@ server   = "example.com:443"
 password = "…"
 # with a self-signed server cert, bootstrap by pinning instead of a CA:
 pinned_cert_sha256 = "<hex printed by gencert>"
+# tls_version = "auto"
 # fingerprint = "chrome"   # default; "rustls" = generic library hello
 # server_plain = true      # server is transport="plain" behind a terminator
 ```
@@ -174,6 +176,23 @@ curl -x http://127.0.0.1:1080 http://example.org
 
 The inbound port auto-detects SOCKS5 (incl. UDP ASSOCIATE) and HTTP CONNECT
 / absolute-URI proxying — one port for everything.
+
+### TLS versions
+
+Set `tls_version` in either TOML file. Use `"auto"` (the default) to prefer
+TLS 1.3 and accept TLS 1.2. Use `"1.2"` or `"1.3"` to allow only that version.
+When `transport = "plain"`, the external terminator sets the server-side TLS
+policy.
+
+With the default Chrome-style ClientHello, `auto` starts with the built-in
+TLS 1.3 client. A TLS 1.2 ServerHello or a version alert triggers a fresh
+Rustls handshake. After a verified TLS 1.2 handshake, later connections start
+with Rustls and can still negotiate TLS 1.3. Setting `tls_version = "1.2"` or
+`fingerprint = "rustls"` uses Rustls from the first connection.
+
+TLS 1.2 uses the same certificate verification and session-bound Umbra
+authentication as TLS 1.3. It requires Extended Master Secret for application
+authentication with the TLS exporter. [RFC 7627 §5.4](https://www.rfc-editor.org/rfc/rfc7627.html#section-5.4)
 
 ### Enable HTTP first flight
 
@@ -193,7 +212,8 @@ Update both executables, then set `multiplex = true` in `client.toml` and
 restart the client. The default is one authenticated TLS uplink. Set
 `multiplex_uplinks = 2` to spread concurrent TCP tunnels across two uplinks.
 The pool opens uplinks on demand, favoring the least busy one, with up to
-256 active tunnels in total. The supported uplink count is 1–4.
+256 active tunnels in total. The supported uplink count is 1–4. A warm uplink
+lets short TCP requests skip the TCP and TLS handshakes between Umbra peers.
 
 Each uplink has independent flow control and task lifetime. A disconnected
 uplink closes its own TCP tunnels and releases their target sockets. Other
@@ -211,11 +231,11 @@ client sends their target addresses or payloads.
 - **HTTP fallback.** After TLS termination, the server forwards a rejected
   authentication header and the remaining stream to the configured origin.
   Valid authentication is required before opening a connection to a target.
-- **TLS resumption.** Clients cache TLS 1.3 session tickets to resume sessions
-  with fewer handshake bytes. Authentication is sent after the TLS handshake.
-- **TLS record buffering.** The built-in TLS client decrypts records in place
-  and reuses its write buffer. Large writes are split into records of at most
-  16 KiB of plaintext.
+- **TLS resumption.** Clients cache TLS session state to resume sessions with
+  fewer handshake bytes. Authentication is sent after the TLS handshake.
+- **TLS record buffering.** The built-in TLS client receives ciphertext into
+  its record buffer, decrypts it in place, and reuses its write buffer. TCP
+  relays use 16 KiB buffers to carry up to one full record of plaintext.
 - **UDP relay.** UDP ASSOCIATE opens a connected UDP socket per destination
   on the server. A socket and its reader are reclaimed after the endpoint
   expires.
@@ -225,10 +245,6 @@ client sends their target addresses or payloads.
 
 ## Limitations
 
-- The mini-TLS client speaks TLS 1.3 only. The ClientHello still advertises
-  Chrome's TLS 1.2 suites (fingerprint fidelity), but a server that actually
-  negotiates 1.2 will fail the handshake — real TLS 1.3 deployment is
-  universal enough that this is the right trade.
 - `transport = "plain"` mode has no shared TLS exporter between client and
   server (the terminator owns the session), so auth binds to a zero exporter
   and replay protection rests on the nonce cache + ±120 s window — still

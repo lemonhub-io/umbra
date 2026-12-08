@@ -134,6 +134,7 @@ async fn fixture_fp(fingerprint: Option<&str>) -> Fixture {
     let scfg = ServerConfig {
         listen: format!("127.0.0.1:{server_port}"),
         transport: None,
+        tls_version: None,
         cert: Some(cert.to_string_lossy().into()),
         key: Some(key.to_string_lossy().into()),
         fallback: format!("127.0.0.1:{cover_port}"),
@@ -153,6 +154,7 @@ async fn fixture_fp(fingerprint: Option<&str>) -> Fixture {
         pinned_cert_sha256: Some(hex::encode(pin)),
         insecure: None,
         fingerprint: fingerprint.map(String::from),
+        tls_version: None,
         first_flight: None,
         multiplex: None,
         multiplex_uplinks: None,
@@ -305,6 +307,7 @@ async fn test_http_forward_sends_before_status() {
         pinned_cert_sha256: Some(hex::encode(pin)),
         insecure: None,
         fingerprint: None,
+        tls_version: None,
         first_flight: Some(true),
         multiplex: None,
         multiplex_uplinks: None,
@@ -371,6 +374,108 @@ async fn test_http_forward_sends_before_status() {
 }
 
 #[tokio::test]
+async fn test_tls_version_transition_reuses_uplink() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::Arc;
+    use tokio::time::timeout;
+    use umbra_core::tls::VersionPolicy;
+
+    tls::install_provider();
+    let dir = tmpdir();
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    let pin = server::tls::generate_self_signed("localhost", &cert, &key).unwrap();
+    let cover_port = spawn_cover().await.unwrap();
+    let echo_port = spawn_tcp_echo().await.unwrap();
+
+    let mut ports = Vec::new();
+    for version in [VersionPolicy::Tls13, VersionPolicy::Tls12] {
+        let port = free_port().await;
+        tokio::spawn(server::run(ServerConfig {
+            listen: format!("127.0.0.1:{port}"),
+            transport: None,
+            tls_version: Some(version),
+            cert: Some(cert.to_string_lossy().into()),
+            key: Some(key.to_string_lossy().into()),
+            fallback: format!("127.0.0.1:{cover_port}"),
+            users: vec![UserEntry { name: "u1".into(), password: PASSWORD.into() }],
+            udp_timeout_secs: None,
+        }));
+        wait_port(port).await;
+        ports.push(port);
+    }
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = front.local_addr().unwrap();
+    let route = Arc::new(AtomicU16::new(ports[0]));
+    let backend = route.clone();
+    let (accept, mut uplinks) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Ok((mut incoming, _)) = front.accept().await {
+            let port = backend.load(Ordering::Relaxed);
+            let mut outgoing = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let relay = tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
+            });
+            accept.send(relay.abort_handle()).await.unwrap();
+        }
+    });
+
+    let socks_port = free_port().await;
+    tokio::spawn(client::run(ClientConfig {
+        listen: format!("127.0.0.1:{socks_port}"),
+        server: server_addr.to_string(),
+        password: PASSWORD.into(),
+        sni: Some("localhost".into()),
+        pinned_cert_sha256: Some(hex::encode(pin)),
+        insecure: None,
+        fingerprint: None,
+        tls_version: None,
+        first_flight: None,
+        multiplex: Some(true),
+        multiplex_uplinks: None,
+        server_plain: None,
+        udp_timeout_secs: None,
+    }));
+    let target = v4_addr([127, 0, 0, 1], echo_port);
+    let payload: Vec<u8> = (0..64 * 1024).map(|byte| byte as u8).collect();
+    async fn echo(stream: &mut TcpStream, payload: &[u8]) {
+        stream.write_all(payload).await.unwrap();
+        let mut returned = vec![0; payload.len()];
+        stream.read_exact(&mut returned).await.unwrap();
+        assert_eq!(returned, payload);
+    }
+
+    timeout(Duration::from_secs(8), async {
+        wait_port(socks_port).await;
+        let mut tls13 = socks_connect(socks_port, &target).await;
+        let first_uplink = uplinks.recv().await.unwrap();
+        echo(&mut tls13, &payload).await;
+
+        route.store(ports[1], Ordering::Relaxed);
+        first_uplink.abort();
+        assert!(tls13.read_u8().await.is_err());
+
+        let mut tls12 = socks_connect(socks_port, &target).await;
+        let _version_probe = uplinks.recv().await.unwrap();
+        let resumed_uplink = uplinks.recv().await.unwrap();
+        echo(&mut tls12, &payload).await;
+        let mut shared = socks_connect(socks_port, &target).await;
+        echo(&mut shared, &payload).await;
+        assert!(uplinks.try_recv().is_err(), "the TLS 1.2 uplink should be shared");
+
+        resumed_uplink.abort();
+        assert!(shared.read_u8().await.is_err());
+        let mut reconnected = socks_connect(socks_port, &target).await;
+        let _standard_uplink = uplinks.recv().await.unwrap();
+        echo(&mut reconnected, &payload).await;
+        assert!(uplinks.try_recv().is_err(), "a known TLS 1.2 peer should dial only once");
+    })
+    .await
+    .expect("the client must authenticate and transfer data across both TLS versions");
+}
+
+#[tokio::test]
 async fn test_multiplex_uplink_failure_isolation() {
     use tokio::time::timeout;
 
@@ -398,6 +503,7 @@ async fn test_multiplex_uplink_failure_isolation() {
         pinned_cert_sha256: Some(f.cert_pin_hex),
         insecure: None,
         fingerprint: None,
+        tls_version: None,
         first_flight: None,
         multiplex: Some(true),
         multiplex_uplinks: Some(2),
@@ -470,6 +576,7 @@ async fn test_probe_gets_cover() {
         pinned_cert_sha256: Some(f.cert_pin_hex.clone()),
         insecure: None,
         fingerprint: None,
+        tls_version: None,
         first_flight: None,
         multiplex: None,
         multiplex_uplinks: None,
@@ -519,6 +626,7 @@ async fn test_replay_gets_cover() {
         pinned_cert_sha256: Some(f.cert_pin_hex.clone()),
         insecure: None,
         fingerprint: None,
+        tls_version: None,
         first_flight: None,
         multiplex: None,
         multiplex_uplinks: None,
@@ -583,6 +691,7 @@ async fn test_wrong_password_gets_cover() {
         pinned_cert_sha256: Some(f.cert_pin_hex.clone()),
         insecure: None,
         fingerprint: None,
+        tls_version: None,
         first_flight: None,
         multiplex: None,
         multiplex_uplinks: None,
@@ -701,6 +810,7 @@ async fn test_plain_transport() {
     let scfg = ServerConfig {
         listen: format!("127.0.0.1:{server_port}"),
         transport: Some("plain".into()),
+        tls_version: None,
         cert: None,
         key: None,
         fallback: format!("127.0.0.1:{cover_port}"),
@@ -749,6 +859,7 @@ async fn test_plain_transport() {
         pinned_cert_sha256: Some(hex::encode(tpin)),
         insecure: None,
         fingerprint: Some("chrome".into()),
+        tls_version: None,
         first_flight: None,
         multiplex: None,
         multiplex_uplinks: None,

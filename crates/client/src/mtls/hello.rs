@@ -98,8 +98,11 @@ fn ext_supported_groups(group_grease: u16) -> Ext {
     )
 }
 
-fn ext_supported_versions(rng: &mut impl RngCore) -> Ext {
-    let items = vec![grease(rng), 0x0304, 0x0303];
+fn ext_supported_versions(rng: &mut impl RngCore, offer_tls12: bool) -> Ext {
+    let mut items = vec![grease(rng), 0x0304];
+    if offer_tls12 {
+        items.push(0x0303);
+    }
     let mut d = Vec::with_capacity(1 + 2 * items.len());
     d.push((2 * items.len()) as u8);
     for i in items {
@@ -184,6 +187,7 @@ pub struct HelloParams<'a> {
     /// (group, public_key) pairs to put in key_share.
     pub shares: Vec<(u16, Vec<u8>)>,
     pub alpn: Vec<Vec<u8>>,
+    pub offer_tls12: bool,
     pub psk: Option<PskOffer>,
     /// HRR only: echo cookie extension.
     pub cookie: Option<Vec<u8>>,
@@ -225,7 +229,7 @@ pub fn build(params: &HelloParams) -> BuiltHello {
     exts.push(ext(0x0012, vec![])); // signed_certificate_timestamp
     exts.push(ext_key_share(&params.shares, group_grease, rng));
     exts.push(ext_u8list(0x002d, &[0x01])); // psk_key_exchange_modes: psk_dhe_ke
-    exts.push(ext_supported_versions(rng));
+    exts.push(ext_supported_versions(rng, params.offer_tls12));
     // compress_certificate: u8 byte-len + u16 algorithm ids (Chrome: brotli)
     exts.push(ext(0x001b, vec![0x02, 0x00, 0x02]));
     exts.push(ext_alps());
