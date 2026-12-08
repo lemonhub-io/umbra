@@ -2,6 +2,10 @@ use anyhow::{anyhow, Result};
 use rustls::{version, SupportedProtocolVersion};
 use serde::Deserialize;
 
+static BOTH_VERSIONS: &[&SupportedProtocolVersion] = &[&version::TLS13, &version::TLS12];
+static TLS12_ONLY: &[&SupportedProtocolVersion] = &[&version::TLS12];
+static TLS13_ONLY: &[&SupportedProtocolVersion] = &[&version::TLS13];
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 pub enum VersionPolicy {
     #[default]
@@ -16,9 +20,9 @@ pub enum VersionPolicy {
 impl VersionPolicy {
     pub fn supported(self) -> &'static [&'static SupportedProtocolVersion] {
         match self {
-            Self::Auto => &[&version::TLS13, &version::TLS12],
-            Self::Tls12 => &[&version::TLS12],
-            Self::Tls13 => &[&version::TLS13],
+            Self::Auto => BOTH_VERSIONS,
+            Self::Tls12 => TLS12_ONLY,
+            Self::Tls13 => TLS13_ONLY,
         }
     }
 }
